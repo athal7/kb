@@ -226,6 +226,7 @@ class DescribeAcceptanceOnLocalGraph:
             conn.close()
 
     def it_exposes_thin_mcp_tools_and_denies_scope_widening(self):
+        _connect_or_skip().close()
         from kb.kg.mcp import KgMcpServer
 
         server = KgMcpServer(scopes={"public", "private"})
