@@ -14,10 +14,12 @@ dependencies = [
     "pydantic>=2.13.4",
     "pyobjc-framework-EventKit>=12.2.2 ; sys_platform == 'darwin'",
     "tomli-w>=1.2.0",
+    "psycopg[binary]>=3.2",
 ]
 
 [project.scripts]
 kb = "kb.__main__:main"
+kb-kg = "kb.kg.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.12.5,<0.13.0"]
