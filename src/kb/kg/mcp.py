@@ -93,6 +93,150 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["task"],
         },
     },
+    {
+        "name": "kg_remember",
+        "description": (
+            "Append an episode (session/work summary) with provenance. "
+            "Access defaults to private; no hard deletes."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string"},
+                "session_key": {"type": "string"},
+                "desk": {"type": "string"},
+                "episode_scope": {"type": "string"},
+                "at": {"type": "string"},
+                "access": {"type": "string", "enum": ["public", "private", "restricted"]},
+                "confidence": {"type": "number", "default": 0.7},
+                "source_uri": {"type": "string"},
+                "metadata": {"type": "object"},
+                "scope": {
+                    "type": "string",
+                    "description": "Narrow comma-separated caller access scope",
+                },
+            },
+            "required": ["summary"],
+        },
+    },
+    {
+        "name": "kg_assert",
+        "description": (
+            "Assert a claim (subject, predicate, object/value) with provenance, "
+            "dedupe, optional supersession; default access private; no hard deletes."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "subject": {"type": "string"},
+                "predicate": {"type": "string"},
+                "object": {"type": "string"},
+                "value": {},
+                "statement": {"type": "string"},
+                "access": {"type": "string", "enum": ["public", "private", "restricted"]},
+                "confidence": {"type": "number", "default": 0.8},
+                "source_uri": {"type": "string"},
+                "source_kind": {"type": "string", "default": "kg_assert"},
+                "quote": {"type": "string"},
+                "valid_from": {"type": "string"},
+                "valid_to": {"type": "string"},
+                "asserted_by": {"type": "string", "default": "agent:kg"},
+                "status": {
+                    "type": "string",
+                    "enum": ["active", "candidate", "rejected", "superseded"],
+                    "default": "active",
+                },
+                "supersedes": {"type": "string"},
+                "supersede": {"type": "boolean", "default": False},
+                "subject_kind": {"type": "string"},
+                "object_kind": {"type": "string"},
+                "scope": {
+                    "type": "string",
+                    "description": "Narrow comma-separated caller access scope",
+                },
+            },
+            "required": ["subject", "predicate"],
+        },
+    },
+    {
+        "name": "kg_link",
+        "description": (
+            "Assert an entity-to-entity edge with provenance; resolves aliases before "
+            "creating entities; default access private; no hard deletes."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "subject": {"type": "string"},
+                "predicate": {"type": "string"},
+                "object": {"type": "string"},
+                "access": {"type": "string", "enum": ["public", "private", "restricted"]},
+                "confidence": {"type": "number", "default": 0.85},
+                "statement": {"type": "string"},
+                "source_uri": {"type": "string"},
+                "source_kind": {"type": "string", "default": "kg_link"},
+                "quote": {"type": "string"},
+                "valid_from": {"type": "string"},
+                "valid_to": {"type": "string"},
+                "asserted_by": {"type": "string", "default": "agent:kg"},
+                "status": {
+                    "type": "string",
+                    "enum": ["active", "candidate", "rejected", "superseded"],
+                    "default": "active",
+                },
+                "supersedes": {"type": "string"},
+                "supersede": {"type": "boolean", "default": False},
+                "subject_kind": {"type": "string"},
+                "object_kind": {"type": "string"},
+                "scope": {
+                    "type": "string",
+                    "description": "Narrow comma-separated caller access scope",
+                },
+            },
+            "required": ["subject", "predicate", "object"],
+        },
+    },
+    {
+        "name": "kg_explain",
+        "description": "Explain provenance for a claim id or an entity's claims (access-filtered).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "claim": {"type": "string"},
+                "predicate": {"type": "string"},
+                "scope": {"type": "string"},
+            },
+            "required": ["claim"],
+        },
+    },
+    {
+        "name": "kg_review",
+        "description": (
+            "Review queue: candidate/low-confidence claims, open conflicts, dangling aliases."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 50},
+                "confidence_threshold": {"type": "number", "default": 0.55},
+                "include_dangling": {"type": "boolean", "default": True},
+                "scope": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "kg_invalidate",
+        "description": "Invalidate (tombstone) a claim without deleting it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "claim_id": {"type": "string"},
+                "reason": {"type": "string"},
+                "scope": {"type": "string"},
+            },
+            "required": ["claim_id"],
+        },
+    },
 ]
 
 READ_TOOLS = {"kg_resolve", "kg_facts", "kg_traverse", "kg_search", "kg_context"}
@@ -226,6 +370,86 @@ class KgMcpServer:
                     scopes,
                     anchors=args.get("anchors") or [],
                     max_tokens=int(args.get("max_tokens", 1200)),
+                )
+            if name == "kg_remember":
+                return writes.remember(
+                    conn,
+                    str(args.get("summary") or ""),
+                    session_key=args.get("session_key"),
+                    desk=args.get("desk"),
+                    scope=args.get("episode_scope"),
+                    at=args.get("at"),
+                    access=access,
+                    confidence=float(args.get("confidence", 0.7)),
+                    source_uri=args.get("source_uri"),
+                    metadata=args.get("metadata"),
+                )
+            if name == "kg_assert":
+                return writes.assert_claim(
+                    conn,
+                    str(args.get("subject") or ""),
+                    str(args.get("predicate") or ""),
+                    obj=args.get("object"),
+                    value=args.get("value"),
+                    statement=args.get("statement"),
+                    access=access,
+                    confidence=float(args.get("confidence", 0.8)),
+                    source_uri=args.get("source_uri"),
+                    source_kind=str(args.get("source_kind") or "kg_assert"),
+                    quote=args.get("quote"),
+                    valid_from=args.get("valid_from"),
+                    valid_to=args.get("valid_to"),
+                    asserted_by=str(args.get("asserted_by") or "agent:kg"),
+                    status=str(args.get("status") or "active"),
+                    supersedes=args.get("supersedes"),
+                    supersede=bool(args.get("supersede", False)),
+                    subject_kind=args.get("subject_kind"),
+                    object_kind=args.get("object_kind"),
+                    scopes=scopes,
+                )
+            if name == "kg_link":
+                return writes.link(
+                    conn,
+                    str(args.get("subject") or ""),
+                    str(args.get("predicate") or ""),
+                    str(args.get("object") or ""),
+                    access=access,
+                    confidence=float(args.get("confidence", 0.85)),
+                    statement=args.get("statement"),
+                    source_uri=args.get("source_uri"),
+                    source_kind=str(args.get("source_kind") or "kg_link"),
+                    quote=args.get("quote"),
+                    valid_from=args.get("valid_from"),
+                    valid_to=args.get("valid_to"),
+                    asserted_by=str(args.get("asserted_by") or "agent:kg"),
+                    status=str(args.get("status") or "active"),
+                    supersedes=args.get("supersedes"),
+                    supersede=bool(args.get("supersede", False)),
+                    subject_kind=args.get("subject_kind"),
+                    object_kind=args.get("object_kind"),
+                    scopes=scopes,
+                )
+            if name == "kg_explain":
+                return writes.explain(
+                    conn,
+                    str(args.get("claim") or ""),
+                    scopes,
+                    predicate=args.get("predicate"),
+                )
+            if name == "kg_review":
+                return writes.review(
+                    conn,
+                    scopes,
+                    limit=int(args.get("limit", 50)),
+                    confidence_threshold=float(args.get("confidence_threshold", 0.55)),
+                    include_dangling=bool(args.get("include_dangling", True)),
+                )
+            if name == "kg_invalidate":
+                return writes.invalidate_claim(
+                    conn,
+                    str(args.get("claim_id") or ""),
+                    reason=args.get("reason"),
+                    scopes=scopes,
                 )
         raise ValueError(f"unknown tool: {name}")
 
