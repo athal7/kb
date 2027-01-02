@@ -26,12 +26,21 @@ VALID_KINDS = (
     "Document",
     "Topic",
     "Source",
+    "ActionItem",
 )
+
+SCHEMA_VERSION = 2
 
 SCHEMA_SQL = """
 create extension if not exists vector;
 create extension if not exists pg_trgm;
 create extension if not exists btree_gin;
+
+create table if not exists schema_version (
+  version int primary key,
+  applied_at timestamptz not null default now()
+);
+insert into schema_version (version) values (2) on conflict (version) do nothing;
 
 create table if not exists ingest_file (
   file_uri text primary key,
@@ -67,6 +76,22 @@ create table if not exists entity (
 create index if not exists entity_name_trgm on entity using gin (name gin_trgm_ops);
 create index if not exists entity_aliases_gin on entity using gin (aliases);
 create index if not exists entity_access on entity (access);
+
+create table if not exists alias (
+  alias_norm text not null,
+  kind text not null default '',
+  alias text not null,
+  entity_id uuid references entity(id),
+  source text not null default '',
+  ord int not null default 0,
+  status text not null default 'resolved'
+    check (status in ('resolved','dangling','unmapped')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (alias_norm, kind, source)
+);
+create index if not exists alias_entity on alias (entity_id);
+create index if not exists alias_status on alias (status);
 
 create table if not exists claim (
   id uuid primary key,
@@ -110,8 +135,10 @@ create table if not exists document (
   hash text not null,
   file_uri text not null default '',
   updated_at timestamptz not null default now(),
+  invalidated_at timestamptz,
   access text not null check (access in ('public','private','restricted'))
 );
+alter table document add column if not exists invalidated_at timestamptz;
 create index if not exists document_file on document (file_uri);
 create index if not exists document_access on document (access);
 create index if not exists document_type on document (type);
@@ -152,6 +179,41 @@ create table if not exists episode (
 create index if not exists episode_file on episode (file_uri);
 create index if not exists episode_at on episode (at desc);
 create index if not exists episode_access on episode (access);
+
+create table if not exists sync_state (
+  file_uri text primary key,
+  path text not null default '',
+  file_sha text,
+  db_sha text,
+  db_frontmatter jsonb not null default '{}',
+  db_frontmatter_text text not null default '',
+  last_synced_at timestamptz not null default now(),
+  state text not null default 'synced'
+    check (state in ('synced','conflict','deleted')),
+  updated_at timestamptz not null default now()
+);
+alter table sync_state add column if not exists db_frontmatter_text text not null default '';
+create index if not exists sync_state_path on sync_state (path);
+
+create table if not exists sync_conflict (
+  id uuid primary key,
+  file_uri text not null,
+  path text not null,
+  detected_at timestamptz not null default now(),
+  file_sha text,
+  db_sha text,
+  base_sha text,
+  file_frontmatter jsonb not null default '{}',
+  db_frontmatter jsonb not null default '{}',
+  base_frontmatter jsonb not null default '{}',
+  conflict_keys text[] not null default '{}',
+  conflict_path text,
+  status text not null default 'open' check (status in ('open','resolved')),
+  claim_id uuid references claim(id),
+  resolved_at timestamptz,
+  resolution text
+);
+create index if not exists sync_conflict_open on sync_conflict (status, path);
 
 create or replace view current_claim as
   select * from claim

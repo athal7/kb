@@ -1,8 +1,10 @@
-"""Thin MCP stdio server exposing the read-only kg tools.
+"""Thin MCP stdio server exposing the kg read and write tools.
 
 Uses newline-delimited JSON-RPC 2.0 with no external MCP dependency. The server
 scope comes from ``KG_SCOPES`` (default ``public``); each tool call may narrow
-it with a ``scope`` argument but can never widen it.
+it with a ``scope`` argument but can never widen it. The original five read
+tools stay read-only; write tools default access to ``private`` and cannot write
+a label outside the server scope.
 """
 
 from __future__ import annotations
@@ -11,14 +13,14 @@ import json
 import sys
 from typing import Any
 
-from . import queries
+from . import queries, writes
 from .embed import active_backend
 from .schema import connect
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "kg_resolve",
-        "description": "Find entity candidates by name, alias or ID (access-filtered).",
+        "description": "Find entity candidates by name, alias or ID (read-only, access-filtered).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -79,7 +81,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "kg_context",
-        "description": "Assemble a token-bounded context pack for a task.",
+        "description": "Assemble a token-bounded context pack for a task (read-only).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -92,6 +94,9 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+READ_TOOLS = {"kg_resolve", "kg_facts", "kg_traverse", "kg_search", "kg_context"}
+WRITE_TOOLS = {"kg_remember", "kg_assert", "kg_link", "kg_invalidate"}
 
 
 class KgMcpServer:
@@ -114,9 +119,10 @@ class KgMcpServer:
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "kg", "version": "0.1.0"},
                     "instructions": (
-                        "Read-only knowledge graph. Access scope is "
+                        "Knowledge graph (read + write). Access scope is "
                         f"{','.join(sorted(self.scopes))}; private/restricted rows "
-                        "are hidden unless scope was granted."
+                        "are hidden unless scope was granted. Writes default to "
+                        "private, cannot exceed the server scope, and never hard-delete."
                     ),
                 },
             }
@@ -162,8 +168,19 @@ class KgMcpServer:
             "error": {"code": -32601, "message": f"method not found: {method}"},
         }
 
+    def _write_access(self, args: dict[str, Any]) -> str:
+        access = str(args.get("access") or "private")
+        if access not in self.scopes:
+            raise PermissionError(
+                f"requested access '{access}' exceeds server scope "
+                f"({', '.join(sorted(self.scopes))})"
+            )
+        return access
+
     def call_tool(self, name: str, args: dict[str, Any]) -> Any:
         scopes = queries.narrow_scopes(args.get("scope"), self.scopes)
+        if name in WRITE_TOOLS:
+            access = self._write_access(args)
         with connect(self.dsn) as conn:
             if name == "kg_resolve":
                 return queries.resolve(

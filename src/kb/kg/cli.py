@@ -1,15 +1,16 @@
-"""`kg` CLI for the knowledge-graph prototype (read-only queries + import)."""
+"""`kg` CLI: read queries, write verbs, import, sync and dual-read checks."""
 
 from __future__ import annotations
 
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Any
 
 import click
 
-from . import queries
+from . import queries, writes
 from .embed import active_backend
 from .importer import Importer
 from .schema import DEFAULT_DB, apply_schema, connect, ensure_database
@@ -212,6 +213,290 @@ def context_cmd(
             max_tokens=max_tokens,
         )
     _emit(data)
+
+
+@cli.command("remember")
+@click.argument("summary")
+@click.option("--session-key", default=None)
+@click.option("--desk", default=None)
+@click.option("--episode-scope", "episode_scope", default=None)
+@click.option("--at", default=None, help="ISO timestamp (default: now/null).")
+@click.option("--access", default="private", show_default=True)
+@click.option("--confidence", default=0.7, type=float, show_default=True)
+@click.option("--source-uri", default=None)
+@click.option("--metadata", default=None, help="JSON object stored in the source locator.")
+@click.pass_context
+def remember_cmd(
+    ctx: click.Context,
+    summary: str,
+    session_key: str | None,
+    desk: str | None,
+    episode_scope: str | None,
+    at: str | None,
+    access: str,
+    confidence: float,
+    source_uri: str | None,
+    metadata: str | None,
+) -> None:
+    """Append an episode (session/work summary) with provenance."""
+    meta = None
+    if metadata:
+        try:
+            meta = json.loads(metadata)
+        except json.JSONDecodeError as exc:
+            raise click.BadParameter(f"invalid JSON: {exc}", param_hint="--metadata") from exc
+    with connect(_dsn(ctx)) as conn:
+        apply_schema(conn)
+        data = writes.remember(
+            conn,
+            summary,
+            session_key=session_key,
+            desk=desk,
+            scope=episode_scope,
+            at=at,
+            access=access,
+            confidence=confidence,
+            source_uri=source_uri,
+            metadata=meta,
+            asserted_by="human:cli",
+        )
+        conn.commit()
+    _emit(data)
+
+
+@cli.command("assert")
+@click.argument("subject")
+@click.argument("predicate")
+@click.argument("obj", required=False, metavar="[OBJECT]")
+@click.option("--value", default=None, help="Scalar/JSON value (parsed as JSON when possible).")
+@click.option("--statement", default=None)
+@click.option("--access", default="private", show_default=True)
+@click.option("--confidence", default=0.8, type=float, show_default=True)
+@click.option("--source-uri", default=None)
+@click.option("--quote", default=None)
+@click.option("--valid-from", "valid_from", default=None)
+@click.option("--valid-to", "valid_to", default=None)
+@click.option("--asserted-by", "asserted_by", default="human:cli", show_default=True)
+@click.option("--status", default="active", show_default=True)
+@click.option("--supersedes", default=None, help="Claim id to supersede.")
+@click.option("--supersede", is_flag=True, help="Close prior active claims for subject+predicate.")
+@click.option("--subject-kind", default=None)
+@click.option("--object-kind", default=None)
+@click.pass_context
+def assert_cmd(
+    ctx: click.Context,
+    subject: str,
+    predicate: str,
+    obj: str | None,
+    value: str | None,
+    statement: str | None,
+    access: str,
+    confidence: float,
+    source_uri: str | None,
+    quote: str | None,
+    valid_from: str | None,
+    valid_to: str | None,
+    asserted_by: str,
+    status: str,
+    supersedes: str | None,
+    supersede: bool,
+    subject_kind: str | None,
+    object_kind: str | None,
+) -> None:
+    """Assert a claim with provenance, dedupe and optional supersession."""
+    parsed_value: Any = value
+    if value is not None:
+        try:
+            parsed_value = json.loads(value)
+        except json.JSONDecodeError:
+            parsed_value = value
+    with connect(_dsn(ctx)) as conn:
+        apply_schema(conn)
+        data = writes.assert_claim(
+            conn,
+            subject,
+            predicate,
+            obj=obj,
+            value=parsed_value,
+            statement=statement,
+            access=access,
+            confidence=confidence,
+            source_uri=source_uri,
+            quote=quote,
+            valid_from=valid_from,
+            valid_to=valid_to,
+            asserted_by=asserted_by,
+            status=status,
+            supersedes=supersedes,
+            supersede=supersede,
+            subject_kind=subject_kind,
+            object_kind=object_kind,
+        )
+        conn.commit()
+    _emit(data)
+
+
+@cli.command("link")
+@click.argument("subject")
+@click.argument("predicate")
+@click.argument("obj")
+@click.option("--access", default="private", show_default=True)
+@click.option("--confidence", default=0.85, type=float, show_default=True)
+@click.option("--statement", default=None)
+@click.option("--source-uri", default=None)
+@click.option("--quote", default=None)
+@click.option("--valid-from", "valid_from", default=None)
+@click.option("--valid-to", "valid_to", default=None)
+@click.option("--asserted-by", "asserted_by", default="human:cli", show_default=True)
+@click.option("--status", default="active", show_default=True)
+@click.option("--supersedes", default=None)
+@click.option("--supersede", is_flag=True)
+@click.option("--subject-kind", default=None)
+@click.option("--object-kind", default=None)
+@click.pass_context
+def link_cmd(
+    ctx: click.Context,
+    subject: str,
+    predicate: str,
+    obj: str,
+    access: str,
+    confidence: float,
+    statement: str | None,
+    source_uri: str | None,
+    quote: str | None,
+    valid_from: str | None,
+    valid_to: str | None,
+    asserted_by: str,
+    status: str,
+    supersedes: str | None,
+    supersede: bool,
+    subject_kind: str | None,
+    object_kind: str | None,
+) -> None:
+    """Assert an entity-to-entity edge (resolves aliases before creating entities)."""
+    with connect(_dsn(ctx)) as conn:
+        apply_schema(conn)
+        data = writes.link(
+            conn,
+            subject,
+            predicate,
+            obj,
+            access=access,
+            confidence=confidence,
+            statement=statement,
+            source_uri=source_uri,
+            quote=quote,
+            valid_from=valid_from,
+            valid_to=valid_to,
+            asserted_by=asserted_by,
+            status=status,
+            supersedes=supersedes,
+            supersede=supersede,
+            subject_kind=subject_kind,
+            object_kind=object_kind,
+        )
+        conn.commit()
+    _emit(data)
+
+
+@cli.command("explain")
+@click.argument("claim")
+@click.option("--predicate", default=None)
+@click.pass_context
+def explain_cmd(ctx: click.Context, claim: str, predicate: str | None) -> None:
+    """Explain provenance for a claim id or an entity (access-filtered)."""
+    with connect(_dsn(ctx)) as conn:
+        try:
+            data = writes.explain(conn, claim, _scopes(ctx, None), predicate=predicate)
+        except PermissionError as exc:
+            raise click.ClickException(str(exc)) from exc
+    _emit(data)
+
+
+@cli.command("review")
+@click.option("--limit", default=50, show_default=True)
+@click.option("--confidence-threshold", default=0.55, type=float, show_default=True)
+@click.option("--no-dangling", is_flag=True)
+@click.pass_context
+def review_cmd(
+    ctx: click.Context, limit: int, confidence_threshold: float, no_dangling: bool
+) -> None:
+    """Review queue: candidate/low-confidence claims, open conflicts, dangling aliases."""
+    with connect(_dsn(ctx)) as conn:
+        data = writes.review(
+            conn,
+            _scopes(ctx, None),
+            limit=limit,
+            confidence_threshold=confidence_threshold,
+            include_dangling=not no_dangling,
+        )
+    _emit(data)
+
+
+@cli.command("invalidate")
+@click.argument("claim_id")
+@click.option("--reason", default=None)
+@click.pass_context
+def invalidate_cmd(ctx: click.Context, claim_id: str, reason: str | None) -> None:
+    """Tombstone a claim without deleting it."""
+    with connect(_dsn(ctx)) as conn:
+        try:
+            data = writes.invalidate_claim(
+                conn, claim_id, reason=reason, scopes=_scopes(ctx, None)
+            )
+        except (PermissionError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        conn.commit()
+    _emit(data)
+
+
+@cli.command("sync")
+@click.option("--vault", default=None, help="Vault root (use a scratch copy in phase 1).")
+@click.option("--watch", is_flag=True, help="Keep polling instead of one pass.")
+@click.option("--interval", default=2.0, type=float, show_default=True)
+@click.option("--allow-live", is_flag=True, help="Explicitly allow syncing the live vault.")
+@click.pass_context
+def sync_cmd(
+    ctx: click.Context, vault: str | None, watch: bool, interval: float, allow_live: bool
+) -> None:
+    """Run one vault <-> DB sync pass (single-writer advisory lock)."""
+    from .schema import apply_schema
+    from .sync import run_worker
+
+    root = vault or os.environ.get(
+        "KB_ROOT", str(Path.home() / ".local/share/kb")
+    )
+    with connect(_dsn(ctx)) as conn:
+        apply_schema(conn)
+    try:
+        data = run_worker(
+            dsn=_dsn(ctx),
+            vault_root=root,
+            once=not watch,
+            interval=interval,
+            allow_live=allow_live,
+        )
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
+    _emit(data)
+
+
+@cli.command("dualcheck")
+@click.option("--vault", default=None, help="Vault root (default: KB_ROOT).")
+@click.option("--allow-diffs", is_flag=True, help="Exit 0 even when differences exist.")
+@click.pass_context
+def dualcheck_cmd(ctx: click.Context, vault: str | None, allow_diffs: bool) -> None:
+    """Diff vault list/detail queries against the kg-backed adapters."""
+    from .dualcheck import dualcheck
+
+    root = vault or os.environ.get(
+        "KB_ROOT", str(Path.home() / ".local/share/kb")
+    )
+    with connect(_dsn(ctx)) as conn:
+        report = dualcheck(conn, root)
+    _emit(report)
+    if report["diff_count"] and not allow_diffs:
+        ctx.exit(1)
 
 
 @cli.command("mcp")

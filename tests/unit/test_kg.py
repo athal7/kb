@@ -236,13 +236,21 @@ class DescribeAcceptanceOnLocalGraph:
         assert init["result"]["serverInfo"]["name"] == "kg"
         tools = server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         names = {t["name"] for t in tools["result"]["tools"]}
-        assert names == {
+        assert {
             "kg_resolve",
             "kg_facts",
             "kg_traverse",
             "kg_search",
             "kg_context",
-        }
+        } <= names
+        # Phase-1 write verbs are exposed as tools; the original five stay read-only.
+        assert {
+            "kg_remember",
+            "kg_assert",
+            "kg_link",
+            "kg_explain",
+            "kg_review",
+        } <= names
         denied = server.handle(
             {
                 "jsonrpc": "2.0",

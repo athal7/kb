@@ -1,13 +1,19 @@
-"""Read-only importers for the knowledge-graph prototype.
+"""Importers for the knowledge graph (vault Markdown, desk stores, PR cache).
 
 Sources of truth are never modified:
-  * vault markdown notes under ``people/``, ``projects/``, ``products/`` and
-    ``decisions/`` (frontmatter fields, wikilinks, H2 decision sections);
+  * vault markdown notes under ``people/``, ``projects/``, ``products/``,
+    ``decisions/``, ``evaluations/``, ``journal/``, ``desks/`` and
+    ``desk-surfaced/`` (frontmatter, wikilinks, H2 decision sections);
+  * root alias tables ``names.json``, ``projects.json``,
+    ``product-labels.json`` and ``github-repos.json``;
+  * optional ``action-items.md`` at the vault root;
   * desk stores at ``<desks>/<desk>/desk.json`` (items, sessions, feeds);
   * the ``.prs`` review cache at ``<desks>/.prs/*.json``.
 
-Each file is imported once per content hash (``ingest_file``). A changed file
-replaces only its own claims/documents/episodes; entities are upserted.
+Each file is imported once per content hash (``ingest_file``). An unchanged
+file is skipped with no rows written; a changed file invalidates its own old
+claims (no hard deletes) and re-applies its documents/claims/episodes. Entities
+are upserted. Machine-local churn and iCloud conflict copies are never indexed.
 """
 
 from __future__ import annotations
@@ -17,7 +23,7 @@ import json
 import os
 import re
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,11 +31,17 @@ from typing import Any
 import psycopg
 from psycopg.types.json import Jsonb
 
+from kb.core.actionitems import ACTION_ITEMS_FILENAME, ActionItemsFile
 from kb.core.frontmatter import split as split_frontmatter
 from kb.core.markdown import find_wikilinks, split_sections
 
 from .embed import DIM, embed_texts
 from .schema import ACCESS_LEVELS
+from .vaultfs import (
+    MANAGED_DIRS,
+    conflict_copy_base,
+    is_ignored_rel,
+)
 
 NS = uuid.UUID("6f0c2f9e-9d1f-4a09-8d3e-0f6b3c7a2d11")
 ZERO_UUID = "00000000-0000-0000-0000-000000000000"
@@ -147,6 +159,14 @@ def wikilink_targets(text: str) -> list[str]:
     return [m.group(1).strip() for m in WIKILINK_TARGET_RE.finditer(text or "")]
 
 
+def wikilink_raw(value: Any) -> str:
+    """Return the vault frontmatter link text without surrounding brackets."""
+    text = str(value).strip()
+    if text.startswith("[[") and text.endswith("]]"):
+        return text[2:-2].strip()
+    return text
+
+
 def chunk_text(text: str, max_chars: int = 1100, overlap: int = 120) -> list[str]:
     text = text.strip()
     if not text:
@@ -201,11 +221,16 @@ class Importer:
             "documents": 0,
             "chunks": 0,
             "episodes": 0,
+            "alias_resolved": 0,
+            "alias_dangling": 0,
+            "alias_unmapped": 0,
+            "conflict_copies_skipped": 0,
         }
         self._entity_cache: dict[tuple[str, str], str] = {}
         self._vault_entities: dict[str, dict[str, Any]] = {}
         self._alias_index: dict[str, str] = {}
         self._slug_index: dict[str, str] = {}
+        self._db_loaded = False
 
     # ------------------------------------------------------------------ core
     def ensure_entity(
@@ -299,6 +324,7 @@ class Importer:
         status: str = "active",
         superseded_by: str | None = None,
         claim_id: str | None = None,
+        supersede_other: bool = False,
     ) -> str:
         value_key = json.dumps(value, sort_keys=True, default=str) if value is not None else ""
         cid = claim_id or stable_id(
@@ -311,14 +337,38 @@ class Importer:
             source_id or "",
             valid_from.isoformat() if valid_from else "",
         )
+        existing = self.conn.execute(
+            """
+            select id from claim
+            where subject_id = %s and predicate = %s
+              and coalesce(object_id, %s::uuid) = coalesce(%s::uuid, %s::uuid)
+              and statement = %s
+              and coalesce(source_id, %s::uuid) = coalesce(%s::uuid, %s::uuid)
+            limit 1
+            """,
+            (
+                subject_id,
+                predicate,
+                ZERO_UUID,
+                object_id,
+                ZERO_UUID,
+                statement,
+                ZERO_UUID,
+                source_id,
+                ZERO_UUID,
+            ),
+        ).fetchone()
+        if existing and not claim_id:
+            cid = str(existing["id"])
         self.conn.execute(
             """
             insert into claim (
               id, subject_id, predicate, object_id, value, statement,
               valid_from, valid_to, source_id, quote, confidence, asserted_by,
-              status, superseded_by, access
-            ) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+              status, superseded_by, access, invalidated_at
+            ) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,null)
             on conflict (id) do update set
+              object_id = excluded.object_id,
               valid_to = excluded.valid_to,
               valid_from = excluded.valid_from,
               status = excluded.status,
@@ -327,7 +377,10 @@ class Importer:
               statement = excluded.statement,
               quote = excluded.quote,
               confidence = excluded.confidence,
-              access = excluded.access
+              asserted_by = excluded.asserted_by,
+              access = excluded.access,
+              invalidated_at = null,
+              recorded_at = now()
             """,
             (
                 cid,
@@ -347,6 +400,19 @@ class Importer:
                 validate_access(access),
             ),
         )
+        if supersede_other:
+            self.conn.execute(
+                """
+                update claim
+                set status = 'superseded',
+                    superseded_by = %s,
+                    valid_to = coalesce(valid_to, %s, now())
+                where subject_id = %s and predicate = %s and id <> %s
+                  and status = 'active' and valid_to is null
+                  and invalidated_at is null
+                """,
+                (cid, valid_from, subject_id, predicate, cid),
+            )
         return cid
 
     def add_document(
@@ -370,7 +436,8 @@ class Importer:
             on conflict (path) do update set
               type = excluded.type, title = excluded.title, body = excluded.body,
               hash = excluded.hash, file_uri = excluded.file_uri,
-              updated_at = excluded.updated_at, access = excluded.access
+              updated_at = excluded.updated_at, access = excluded.access,
+              invalidated_at = null
             """,
             (
                 doc_id,
@@ -385,6 +452,7 @@ class Importer:
             ),
         )
         self.conn.execute("delete from chunk where document_id = %s", (doc_id,))
+        self.conn.execute("delete from mention where document_id = %s", (doc_id,))
         chunks = chunk_text(body)
         if chunks:
             vectors = embed_texts(chunks)
@@ -472,15 +540,23 @@ class Importer:
         return not (row and row["sha256"] == sha)
 
     def _clear_file(self, file_uri: str) -> None:
+        """Invalidate the previous import of a changed file without hard deletes."""
         self.conn.execute(
             """
-            delete from claim where source_id in (select id from source where file_uri = %s)
+            update claim
+            set invalidated_at = coalesce(invalidated_at, now()),
+                status = case when status = 'active' then 'superseded' else status end
+            where source_id in (select id from source where file_uri = %s)
+              and invalidated_at is null
             """,
             (file_uri,),
         )
-        self.conn.execute("delete from document where file_uri = %s", (file_uri,))
-        self.conn.execute("delete from episode where file_uri = %s", (file_uri,))
-        self.conn.execute("delete from source where file_uri = %s", (file_uri,))
+        # Documents are replaced in place by add_document (same path); chunks and
+        # mentions are derived and refreshed there. Sources and episodes stay for audit.
+        self.conn.execute(
+            "update document set invalidated_at = now() where file_uri = %s",
+            (file_uri,),
+        )
 
     def _mark_file(self, file_uri: str, sha: str) -> None:
         self.conn.execute(
@@ -492,43 +568,93 @@ class Importer:
         )
 
     # ------------------------------------------------------------------ vault
-    def import_vault(self) -> None:
+    def _load_db_indexes(self) -> None:
+        """Load existing entities and alias mappings so unchanged files still resolve."""
+        if self._db_loaded:
+            return
+        self._db_loaded = True
+        rows = self.conn.execute("select id, kind, name, aliases from entity").fetchall()
+        for row in rows:
+            eid = str(row["id"])
+            kind = row["kind"]
+            name = row["name"]
+            self._entity_cache[(kind, name)] = eid
+            for key in [name, *(row["aliases"] or [])]:
+                if key:
+                    self._alias_index.setdefault(str(key).lower(), eid)
+                    self._slug_index.setdefault(slugify(str(key)), eid)
+        alias_rows = self.conn.execute(
+            """
+            select alias_norm, entity_id from alias
+            where status = 'resolved' and entity_id is not null
+            """
+        ).fetchall()
+        for row in alias_rows:
+            self._alias_index[row["alias_norm"].lower()] = str(row["entity_id"])
+
+    def import_vault(self, *, only_rels: set[str] | None = None) -> None:
         root = self.vault_root
         if not root.is_dir():
             return
+        self._load_db_indexes()
         notes: list[dict[str, Any]] = []
-        for subdir in ("people", "projects", "products", "decisions"):
+        for subdir in MANAGED_DIRS:
             folder = root / subdir
             if not folder.is_dir():
                 continue
-            for path in sorted(folder.glob("*.md")):
+            for path in sorted(folder.rglob("*.md")):
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(root).as_posix()
+                if is_ignored_rel(rel):
+                    continue
+                if conflict_copy_base(path, root) is not None:
+                    self.stats["conflict_copies_skipped"] += 1
+                    continue
+                if only_rels is not None and rel not in only_rels:
+                    continue
                 raw = path.read_text(encoding="utf-8", errors="replace")
                 split = split_frontmatter(raw)
                 fm = split.frontmatter or {}
                 body = split.body
-                note_type = str(fm.get("type") or self._default_type(subdir))
+                if subdir in ("journal", "desks", "desk-surfaced"):
+                    note_type = self._default_type(subdir)
+                else:
+                    note_type = str(fm.get("type") or self._default_type(subdir))
                 title = first_heading(body) or str(fm.get("title") or path.stem)
+                file_uri = path.resolve().as_uri()
                 notes.append(
                     {
                         "path": path,
-                        "rel": path.relative_to(root).as_posix(),
+                        "rel": rel,
                         "raw": raw,
                         "fm": fm,
                         "body": body,
                         "type": note_type,
                         "title": title,
+                        "file_uri": file_uri,
+                        "sha": sha256_text(raw),
                         "access": validate_access(
                             str(fm["access"]) if fm.get("access") else "private"
                         ),
                     }
                 )
-        # Pass 1: entity skeletons and alias index.
+        changed: list[dict[str, Any]] = []
         for note in notes:
+            self.stats["files_seen"] += 1
+            if only_rels is None and not self._file_changed(note["file_uri"], note["sha"]):
+                self.stats["files_skipped"] += 1
+                continue
+            changed.append(note)
+        # Pass 1: entity skeletons and alias index for changed notes.
+        for note in changed:
             self._vault_entity(note, create=True)
         # Pass 2: claims, documents, chunks, mentions.
-        for note in notes:
+        for note in changed:
             self._import_vault_note(note)
-        self._import_recorded_decisions(notes)
+        if only_rels is None:
+            self._import_alias_tables(root)
+            self._import_action_items(root)
 
     def _default_type(self, subdir: str) -> str:
         return {
@@ -536,6 +662,10 @@ class Importer:
             "projects": "project",
             "products": "product",
             "decisions": "decisions",
+            "evaluations": "evaluation",
+            "journal": "journal",
+            "desks": "desk",
+            "desk-surfaced": "desk-surfaced",
         }.get(subdir, "note")
 
     def _vault_entity(self, note: dict[str, Any], *, create: bool) -> dict[str, Any]:
@@ -548,16 +678,18 @@ class Importer:
             "person": "Person",
             "project": "Project",
             "product": "Product",
-            "decisions": "Document",
         }
         kind = kind_map.get(note_type, "Document")
         name = note["title"]
-        aliases = [a for a in (fm.get("aliases") or []) if isinstance(a, str)]
+        explicit_aliases = [a for a in (fm.get("aliases") or []) if isinstance(a, str)]
+        aliases = list(explicit_aliases)
         aliases.append(note["path"].stem)
         if note_type == "person":
+            slack = fm.get("slack_id") if fm.get("slack_id") is not None else fm.get("slack")
             props = {
                 "email": fm.get("email"),
-                "slack": fm.get("slack"),
+                "slack": slack,
+                "slack_id": slack,
                 "github": fm.get("github"),
                 "title": fm.get("title"),
                 "team": fm.get("team"),
@@ -594,6 +726,7 @@ class Importer:
             "kind": kind,
             "name": name,
             "aliases": aliases,
+            "explicit_aliases": explicit_aliases,
             "props": props,
         }
         self._vault_entities[rel] = info
@@ -602,6 +735,15 @@ class Importer:
                 kind, name, aliases=aliases, props=props, access=note["access"]
             )
             info["id"] = eid
+            for ord_, alias in enumerate(explicit_aliases):
+                self._record_alias(
+                    alias,
+                    eid,
+                    kind=kind,
+                    source="vault",
+                    ord_=ord_,
+                    status="resolved",
+                )
             # Repo entities declared by products/projects.
             if note_type == "product":
                 self._product_repos(note, eid)
@@ -612,6 +754,55 @@ class Importer:
         for repo in props.get("repos") or []:
             self._slug_index.setdefault(slugify(str(repo)), self._resolve_repo_id(str(repo), ""))
         return info
+
+    def _record_alias(
+        self,
+        alias: str,
+        entity_id: str | None,
+        *,
+        kind: str,
+        source: str,
+        ord_: int = 0,
+        status: str = "resolved",
+        overwrite: bool = True,
+    ) -> None:
+        alias = (alias or "").strip()
+        if not alias:
+            return
+        norm = alias.casefold()
+        if status == "resolved":
+            self.stats["alias_resolved"] += 1
+        elif status == "dangling":
+            self.stats["alias_dangling"] += 1
+        elif status == "unmapped":
+            self.stats["alias_unmapped"] += 1
+        if overwrite:
+            self.conn.execute(
+                """
+                insert into alias (alias_norm, kind, alias, entity_id, source, ord, status)
+                values (%s,%s,%s,%s,%s,%s,%s)
+                on conflict (alias_norm, kind, source) do update set
+                  alias = excluded.alias,
+                  entity_id = excluded.entity_id,
+                  ord = excluded.ord,
+                  status = excluded.status,
+                  updated_at = now()
+                where alias.alias is distinct from excluded.alias
+                   or alias.entity_id is distinct from excluded.entity_id
+                   or alias.ord is distinct from excluded.ord
+                   or alias.status is distinct from excluded.status
+                """,
+                (norm, kind, alias, entity_id, source, ord_, status),
+            )
+        else:
+            self.conn.execute(
+                """
+                insert into alias (alias_norm, kind, alias, entity_id, source, ord, status)
+                values (%s,%s,%s,%s,%s,%s,%s)
+                on conflict (alias_norm, kind, source) do nothing
+                """,
+                (norm, kind, alias, entity_id, source, ord_, status),
+            )
 
     def _resolve_repo_id(self, short_or_full: str, github: str) -> str | None:
         name = short_or_full
@@ -660,18 +851,17 @@ class Importer:
         return pairs
 
     def _import_vault_note(self, note: dict[str, Any]) -> None:
-        self.stats["files_seen"] += 1
-        file_uri = note["path"].resolve().as_uri()
-        sha = sha256_text(note["raw"])
-        if not self._file_changed(file_uri, sha):
-            self.stats["files_skipped"] += 1
-            return
+        file_uri = note.get("file_uri") or note["path"].resolve().as_uri()
+        sha = note.get("sha") or sha256_text(note["raw"])
         self._clear_file(file_uri)
         self.stats["files_imported"] += 1
         access = note["access"]
         fm = note["fm"]
         rel = note["rel"]
-        info = self._vault_entities[rel]
+        info = self._vault_entities.get(rel)
+        if info is None:
+            # Sync worker may import a single file without the pass-1 note cache.
+            info = self._vault_entity(note, create=True)
         eid = info.get("id")
         note_type = note["type"]
         last_updated = parse_dt(str(fm.get("last_updated") or "")) or datetime.now(UTC)
@@ -693,18 +883,19 @@ class Importer:
             updated_at=last_updated,
         )
         asserted = "extract:vault_frontmatter"
-        if eid:
-            self._claim_wikilinks(
-                eid, doc_id, note["body"], note, source_id, access, valid_from=last_updated
-            )
+        self._claim_wikilinks(
+            eid, doc_id, note["body"], note, source_id, access, valid_from=last_updated
+        )
         if note_type == "person" and eid:
             for pred, field in (
                 ("has_email", "email"),
                 ("has_title", "title"),
                 ("has_github", "github"),
-                ("has_slack", "slack"),
+                ("has_slack", "slack_id"),
             ):
                 val = fm.get(field)
+                if field == "slack_id" and not val:
+                    val = fm.get("slack")
                 if val:
                     self.add_claim(
                         subject_id=eid,
@@ -716,6 +907,7 @@ class Importer:
                         valid_from=last_updated,
                         confidence=0.95,
                         asserted_by=asserted,
+                        supersede_other=True,
                     )
             team = fm.get("team")
             if team:
@@ -730,14 +922,20 @@ class Importer:
                     valid_from=last_updated,
                     confidence=0.9,
                     asserted_by=asserted,
+                    supersede_other=True,
                 )
-            for target in fm.get("projects") or []:
+            for idx, target in enumerate(fm.get("projects") or []):
                 pid = self._resolve_ref(str(target))
                 if pid:
                     self.add_claim(
                         subject_id=eid,
                         predicate="works_on",
                         object_id=pid,
+                        value={
+                            "ord": idx,
+                            "target": wikilink_raw(target),
+                            "role": "person_projects",
+                        },
                         statement=f"{note['title']} works on {self._entity_name(pid)}",
                         access=access,
                         source_id=source_id,
@@ -757,6 +955,7 @@ class Importer:
                     valid_from=last_updated,
                     confidence=0.95,
                     asserted_by=asserted,
+                    supersede_other=True,
                 )
             if fm.get("github"):
                 self.add_claim(
@@ -769,6 +968,7 @@ class Importer:
                     valid_from=last_updated,
                     confidence=0.95,
                     asserted_by=asserted,
+                    supersede_other=True,
                 )
             if fm.get("product"):
                 pid = self._resolve_ref(str(fm["product"]))
@@ -777,20 +977,27 @@ class Importer:
                         subject_id=eid,
                         predicate="part_of",
                         object_id=pid,
+                        value={"target": wikilink_raw(fm["product"]), "role": "project_product"},
                         statement=f"{note['title']} is part of {self._entity_name(pid)}",
                         access=access,
                         source_id=source_id,
                         valid_from=last_updated,
                         confidence=0.9,
                         asserted_by=asserted,
+                        supersede_other=True,
                     )
-            for target in fm.get("people") or []:
+            for idx, target in enumerate(fm.get("people") or []):
                 person_id = self._resolve_ref(str(target))
                 if person_id:
                     self.add_claim(
                         subject_id=person_id,
                         predicate="works_on",
                         object_id=eid,
+                        value={
+                            "ord": idx,
+                            "target": wikilink_raw(target),
+                            "role": "project_people",
+                        },
                         statement=f"{self._entity_name(person_id)} works on {note['title']}",
                         access=access,
                         source_id=source_id,
@@ -810,6 +1017,7 @@ class Importer:
                     valid_from=last_updated,
                     confidence=0.95,
                     asserted_by=asserted,
+                    supersede_other=True,
                 )
             for repo_id, short, url in info.get("repo_ids", []):
                 self.add_claim(
@@ -850,7 +1058,57 @@ class Importer:
                     )
         if note_type == "decisions":
             self._import_decision_sections(note, doc_id, source_id, last_updated)
+        if note_type in ("product", "project", "person"):
+            self._import_recorded_decisions_note(note)
+        self._sync_state_for_note(note)
         self._mark_file(file_uri, sha)
+
+    def _sync_state_for_note(self, note: dict[str, Any]) -> None:
+        """Record the per-file hash and DB frontmatter snapshot for 3-way sync."""
+        from .projection import normalize_fm, render_note, split_raw_frontmatter
+
+        rel = note["rel"]
+        file_uri = note.get("file_uri") or note["path"].resolve().as_uri()
+        sha = note.get("sha") or sha256_text(note["raw"])
+        fm_norm = normalize_fm(note["fm"])
+        fm_raw, _body, has_fm = split_raw_frontmatter(note["raw"])
+        fm_text = fm_raw if has_fm and fm_raw is not None else ""
+        self.conn.execute(
+            """
+            insert into sync_state (
+              file_uri, path, file_sha, db_sha, db_frontmatter, db_frontmatter_text,
+              last_synced_at, state, updated_at
+            ) values (%s,%s,%s,null,%s,%s,now(),'synced',now())
+            on conflict (file_uri) do update set
+              path = excluded.path,
+              file_sha = excluded.file_sha,
+              db_frontmatter = excluded.db_frontmatter,
+              db_frontmatter_text = excluded.db_frontmatter_text,
+              state = 'synced',
+              updated_at = now()
+            """,
+            (file_uri, rel, sha, Jsonb(fm_norm), fm_text),
+        )
+        doc_row = self.conn.execute(
+            """
+            select id, path, type, title, body, hash, file_uri, updated_at, access
+            from document where path = %s
+            """,
+            (f"vault://{rel}",),
+        ).fetchone()
+        if doc_row:
+            rendered = render_note(
+                self.conn,
+                rel=rel,
+                doc=dict(doc_row),
+                base_fm=fm_norm,
+                base_fm_text=fm_text or None,
+                note_type=note["type"],
+            )
+            self.conn.execute(
+                "update sync_state set db_sha = %s, last_synced_at = now() where file_uri = %s",
+                (sha256_text(rendered), file_uri),
+            )
 
     def _import_decision_sections(
         self,
@@ -913,59 +1171,58 @@ class Importer:
                 if tid:
                     self.add_mention(doc_id, tid, "mentions")
 
-    def _import_recorded_decisions(self, notes: list[dict[str, Any]]) -> None:
-        for note in notes:
-            if note["type"] not in ("product", "project", "person"):
+    def _import_recorded_decisions_note(self, note: dict[str, Any]) -> None:
+        if note["type"] not in ("product", "project", "person"):
+            return
+        file_uri = note.get("file_uri") or note["path"].resolve().as_uri()
+        sha = note.get("sha") or sha256_text(note["raw"])
+        access = note["access"]
+        last_updated = parse_dt(str(note["fm"].get("last_updated") or "")) or datetime.now(UTC)
+        lines = note["body"].splitlines()
+        count = 0
+        for idx, line in enumerate(lines):
+            m = re.search(r"Recorded decisions?:\s*(.+)", line)
+            if not m:
                 continue
-            file_uri = note["path"].resolve().as_uri()
-            sha = sha256_text(note["raw"])
-            access = note["access"]
-            last_updated = parse_dt(str(note["fm"].get("last_updated") or "")) or datetime.now(UTC)
-            lines = note["body"].splitlines()
-            count = 0
-            for idx, line in enumerate(lines):
-                m = re.search(r"Recorded decisions?:\s*(.+)", line)
-                if not m:
-                    continue
-                count += 1
-                bold = re.match(r"^-?\s*\*\*(.+?)(?:\((\d{4}-\d{2}-\d{2})[^)]*\))?\s*:\*\*", line)
-                if bold:
-                    name = re.sub(r"\s+", " ", bold.group(1)).strip().rstrip(":")
-                else:
-                    name = f"{note['title']} recorded decisions {count}"
-                if len(name) > 120:
-                    name = name[:117] + "..."
-                eid = self.ensure_entity(
-                    "Decision",
-                    name,
-                    aliases=[],
-                    props={"file": note["rel"], "line": idx + 1, "kind": "recorded_decision"},
-                    access=access,
-                )
-                src = self.ensure_source(
-                    kind="vault_recorded_decision",
-                    uri=f"{file_uri}#line/{idx + 1}",
-                    file_uri=file_uri,
-                    sha=sha,
-                    access=access,
-                    locator={"file": note["rel"], "line": idx + 1},
-                )
-                quote = m.group(1).strip()[:1500]
-                valid_from = extract_date(line) or last_updated
-                self.add_claim(
-                    subject_id=eid,
-                    predicate="decided",
-                    statement=f"Decision: {name} — {quote[:700]}",
-                    value={"text": quote, "heading": name},
-                    access=access,
-                    source_id=src,
-                    quote=quote,
-                    confidence=0.85,
-                    asserted_by="extract:vault_recorded_decision",
-                    valid_from=valid_from,
-                )
-                self._link_decision_mentions(eid, line, note, access, src, valid_from)
-                self._tag_topics(eid, line, access, src, valid_from)
+            count += 1
+            bold = re.match(r"^-?\s*\*\*(.+?)(?:\((\d{4}-\d{2}-\d{2})[^)]*\))?\s*:\*\*", line)
+            if bold:
+                name = re.sub(r"\s+", " ", bold.group(1)).strip().rstrip(":")
+            else:
+                name = f"{note['title']} recorded decisions {count}"
+            if len(name) > 120:
+                name = name[:117] + "..."
+            eid = self.ensure_entity(
+                "Decision",
+                name,
+                aliases=[],
+                props={"file": note["rel"], "line": idx + 1, "kind": "recorded_decision"},
+                access=access,
+            )
+            src = self.ensure_source(
+                kind="vault_recorded_decision",
+                uri=f"{file_uri}#line/{idx + 1}",
+                file_uri=file_uri,
+                sha=sha,
+                access=access,
+                locator={"file": note["rel"], "line": idx + 1},
+            )
+            quote = m.group(1).strip()[:1500]
+            valid_from = extract_date(line) or last_updated
+            self.add_claim(
+                subject_id=eid,
+                predicate="decided",
+                statement=f"Decision: {name} — {quote[:700]}",
+                value={"text": quote, "heading": name},
+                access=access,
+                source_id=src,
+                quote=quote,
+                confidence=0.85,
+                asserted_by="extract:vault_recorded_decision",
+                valid_from=valid_from,
+            )
+            self._link_decision_mentions(eid, line, note, access, src, valid_from)
+            self._tag_topics(eid, line, access, src, valid_from)
 
     def _link_decision_mentions(
         self,
@@ -1073,7 +1330,7 @@ class Importer:
 
     def _claim_wikilinks(
         self,
-        subject_id: str,
+        subject_id: str | None,
         doc_id: str,
         body: str,
         note: dict[str, Any],
@@ -1082,14 +1339,261 @@ class Importer:
         *,
         valid_from: datetime | None,
     ) -> None:
+        del subject_id, note, source_id, access, valid_from
         for link in find_wikilinks(body):
             tid = self._resolve_ref(link.raw_text)
-            if not tid or tid == subject_id:
+            if tid:
+                self.add_mention(doc_id, tid, "mentions")
+
+    # ----------------------------------------------------- alias / action items
+    def _find_entity_by_name(
+        self, name: str, *, kinds: Sequence[str] | None = None
+    ) -> tuple[str, str] | None:
+        text = (name or "").strip().strip('"')
+        if not text:
+            return None
+        kind_list = list(kinds) if kinds else None
+        row = self.conn.execute(
+            """
+            select id, kind from entity
+            where (%s::text[] is null or kind = any(%s))
+              and (
+                lower(name) = lower(%s)
+                or exists (select 1 from unnest(aliases) a where lower(a) = lower(%s))
+              )
+            order by (lower(name) = lower(%s)) desc,
+                     (case when kind = 'Repo' then 1 else 0 end),
+                     name
+            limit 1
+            """,
+            (kind_list, kind_list, text, text, text),
+        ).fetchone()
+        if row:
+            return str(row["id"]), str(row["kind"])
+        direct = self._resolve_ref(text)
+        if direct:
+            row = self.conn.execute(
+                "select id, kind from entity where id = %s", (direct,)
+            ).fetchone()
+            if row and (kind_list is None or row["kind"] in kind_list):
+                return str(row["id"]), str(row["kind"])
+        return None
+
+    def _import_alias_tables(self, root: Path) -> None:
+        specs = (
+            "github-repos.json",
+            "product-labels.json",
+            "projects.json",
+            "names.json",
+        )
+        for fname in specs:
+            path = root / fname
+            if not path.is_file():
                 continue
-            self.add_mention(doc_id, tid, "mentions")
+            self.stats["files_seen"] += 1
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            sha = sha256_text(raw)
+            file_uri = path.resolve().as_uri()
+            if not self._file_changed(file_uri, sha):
+                self.stats["files_skipped"] += 1
+                continue
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            self.stats["files_imported"] += 1
+            if fname == "names.json":
+                for idx, (key, val) in enumerate(data.items()):
+                    key = str(key or "").strip()
+                    val = str(val or "").strip()
+                    if not key:
+                        continue
+                    if not val:
+                        self._record_alias(
+                            key, None, kind="Person", source="json:names",
+                            ord_=idx, status="unmapped",
+                        )
+                        continue
+                    hit = self._find_entity_by_name(val, kinds=("Person",))
+                    if hit:
+                        self._record_alias(
+                            key, hit[0], kind="Person", source="json:names", ord_=idx
+                        )
+                    else:
+                        self._record_alias(
+                            key, None, kind="Person", source="json:names",
+                            ord_=idx, status="dangling",
+                        )
+            elif fname == "projects.json":
+                for idx, (key, val) in enumerate(data.items()):
+                    key = str(key or "").strip()
+                    val = str(val or "").strip()
+                    if not key:
+                        continue
+                    if not val:
+                        self._record_alias(
+                            key, None, kind="", source="json:projects",
+                            ord_=idx, status="unmapped",
+                        )
+                        continue
+                    hit = self._find_entity_by_name(val, kinds=("Project", "Product"))
+                    if hit:
+                        self._record_alias(
+                            key, hit[0], kind="", source="json:projects", ord_=idx
+                        )
+                    else:
+                        self._record_alias(
+                            key, None, kind="", source="json:projects",
+                            ord_=idx, status="dangling",
+                        )
+            elif fname == "product-labels.json":
+                for idx, (key, val) in enumerate(data.items()):
+                    key = str(key or "").strip()
+                    val = str(val or "").strip()
+                    if not key:
+                        continue
+                    if not val:
+                        self._record_alias(
+                            key, None, kind="", source="json:product-labels",
+                            ord_=idx, status="unmapped",
+                        )
+                        continue
+                    hit = self._find_entity_by_name(
+                        val, kinds=("Product", "Project", "Repo")
+                    )
+                    if hit:
+                        self._record_alias(
+                            key, hit[0], kind="", source="json:product-labels", ord_=idx
+                        )
+                    else:
+                        self._record_alias(
+                            key, None, kind="", source="json:product-labels",
+                            ord_=idx, status="dangling",
+                        )
+            else:  # github-repos.json
+                org = str(data.get("_org") or "0din-ai").strip()
+                idx = 0
+                for key, val in data.items():
+                    if key == "_org":
+                        continue
+                    key = str(key or "").strip()
+                    val = str(val or "").strip()
+                    if not key:
+                        continue
+                    if not val:
+                        self._record_alias(
+                            key, None, kind="", source="json:github-repos",
+                            ord_=idx, status="unmapped",
+                        )
+                        idx += 1
+                        continue
+                    hit = self._find_entity_by_name(
+                        val, kinds=("Product", "Project", "Repo")
+                    )
+                    if hit:
+                        self._record_alias(
+                            key, hit[0], kind="", source="json:github-repos", ord_=idx
+                        )
+                        # Also alias the full owner/repo when a Repo entity exists.
+                        full_hit = self._find_entity_by_name(
+                            f"{org}/{key}", kinds=("Repo",)
+                        )
+                        if full_hit:
+                            self._record_alias(
+                                f"{org}/{key}", full_hit[0], kind="",
+                                source="json:github-repos", ord_=idx,
+                            )
+                    else:
+                        self._record_alias(
+                            key, None, kind="", source="json:github-repos",
+                            ord_=idx, status="dangling",
+                        )
+                    idx += 1
+            self._mark_file(file_uri, sha)
+
+    def _import_action_items(self, root: Path) -> None:
+        path = root / ACTION_ITEMS_FILENAME
+        if not path.is_file():
+            return
+        self.stats["files_seen"] += 1
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        sha = sha256_text(raw)
+        file_uri = path.resolve().as_uri()
+        if not self._file_changed(file_uri, sha):
+            self.stats["files_skipped"] += 1
+            return
+        try:
+            parsed = ActionItemsFile.parse(raw)
+        except Exception:
+            return
+        self._clear_file(file_uri)
+        self.stats["files_imported"] += 1
+        access = "private"
+        source_id = self.ensure_source(
+            kind="vault_action_items",
+            uri=file_uri,
+            file_uri=file_uri,
+            sha=sha,
+            access=access,
+            locator={"file": ACTION_ITEMS_FILENAME},
+        )
+        doc_id = self.add_document(
+            path=f"vault://{ACTION_ITEMS_FILENAME}",
+            doc_type="action-items",
+            title="Action items",
+            body=raw,
+            access=access,
+            file_uri=file_uri,
+            updated_at=datetime.now(UTC),
+        )
+        for item in parsed.items:
+            status = (
+                "completed" if item.checked else "in_progress" if item.in_progress else "todo"
+            )
+            identity = f"{item.source_group or ''}|{item.text}"
+            h = sha256_text(identity)[:12]
+            name = f"{item.source_group or 'Ongoing'}: {item.text[:100]} [{h}]"
+            eid = self.ensure_entity(
+                "ActionItem",
+                name,
+                aliases=[],
+                props={
+                    "source_group": item.source_group,
+                    "text": item.text,
+                    "raw_line": item.raw_line,
+                    "line_no": item.line_no,
+                    "person_prefix": item.person_prefix,
+                    "wikilinks": item.wikilinks,
+                    "external_links": item.external_links,
+                    "linear_refs": item.linear_refs,
+                },
+                access=access,
+            )
+            self.add_claim(
+                subject_id=eid,
+                predicate="has_status",
+                statement=f"action item {item.text[:120]} status is {status}",
+                value={
+                    "value": status,
+                    "line_no": item.line_no,
+                    "source_group": item.source_group,
+                },
+                access=access,
+                source_id=source_id,
+                confidence=0.95,
+                asserted_by="extract:action_items",
+            )
+            for target in item.wikilinks:
+                tid = self._resolve_ref(target)
+                if tid:
+                    self.add_mention(doc_id, tid, "mentions")
+        self._mark_file(file_uri, sha)
 
     # ------------------------------------------------------------------ desk
     def import_desks(self) -> None:
+        self._load_db_indexes()
         root = self.desks_root
         if not root.is_dir():
             return
@@ -1626,6 +2130,7 @@ class Importer:
 
     # ------------------------------------------------------------- orchestrator
     def run(self) -> dict[str, int]:
+        self._load_db_indexes()
         self.import_vault()
         self.import_desks()
         self.conn.commit()
@@ -1637,6 +2142,12 @@ class Importer:
         ).fetchone()["n"]
         self.stats["documents"] = self.conn.execute(
             "select count(*) as n from document"
+        ).fetchone()["n"]
+        self.stats["vault_documents"] = self.conn.execute(
+            """
+            select count(*) as n from document
+            where path like 'vault://%' and invalidated_at is null
+            """
         ).fetchone()["n"]
         self.stats["chunks"] = self.conn.execute(
             "select count(*) as n from chunk"

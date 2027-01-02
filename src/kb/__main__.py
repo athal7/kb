@@ -99,6 +99,31 @@ def _build_index() -> VaultIndex:
     return VaultIndex.build(kb_root)
 
 
+def _kg_adapter_conn():
+    """Return a kg connection only when the phase-2 flag is explicitly enabled.
+
+    Default OFF: the old VaultIndex stays the kb CLI/TUI source of truth in
+    phase 1. The kg-backed adapter shims live in kb.kg.adapters.
+    """
+    from kb.kg.adapters import adapter_enabled
+
+    if not adapter_enabled():
+        return None
+    try:
+        from kb.kg.queries import parse_scopes
+        from kb.kg.schema import connect
+
+        return connect(), parse_scopes(os.environ.get("KG_SCOPES"))
+    except Exception:
+        return None
+
+
+def _kg_adapter_scopes() -> set[str]:
+    from kb.kg.queries import parse_scopes
+
+    return parse_scopes(os.environ.get("KG_SCOPES"))
+
+
 def _entity_display_name(entity: Person | Project | Product) -> str:
     """The vault's H1-heading-is-the-display-name convention (see index.py's
     _title_of) isn't exposed on the entity itself, since VaultIndex only tracks
@@ -277,8 +302,18 @@ def people() -> None:
 @click.pass_context
 def people_list(ctx: click.Context) -> None:
     """Print every person in the vault."""
-    index = _build_index()
-    people_dicts = [_person_to_dict(p) for p in index.all_people()]
+    kg = _kg_adapter_conn()
+    if kg is not None:
+        conn, _scopes = kg
+        try:
+            from kb.kg import adapters
+
+            people_dicts = adapters.people_list(conn, _kg_adapter_scopes())
+        finally:
+            conn.close()
+    else:
+        index = _build_index()
+        people_dicts = [_person_to_dict(p) for p in index.all_people()]
     fmt = _get_format(ctx)
     if fmt == "json":
         click.echo(json.dumps(people_dicts, indent=2))
@@ -292,8 +327,20 @@ def people_list(ctx: click.Context) -> None:
 @click.pass_context
 def people_show(ctx: click.Context, name: str) -> None:
     """Print one person's record, looked up by name or alias."""
-    index = _build_index()
-    person = index.person(name)
+    kg = _kg_adapter_conn()
+    if kg is not None:
+        conn, _scopes = kg
+        try:
+            from kb.kg import adapters
+
+            person_dict = adapters.people_show(conn, name, _kg_adapter_scopes())
+        finally:
+            conn.close()
+        person = person_dict is not None
+    else:
+        index = _build_index()
+        person = index.person(name)
+        person_dict = _person_to_dict(person) if person else None
     fmt = _get_format(ctx)
     if person is None:
         # Keep stdout clean JSON-on-success; the error goes to stderr and the
@@ -304,7 +351,6 @@ def people_show(ctx: click.Context, name: str) -> None:
             click.echo(f"Error: person '{name}' not found", err=True)
         ctx.exit(1)
 
-    person_dict = _person_to_dict(person)
     if fmt == "json":
         click.echo(json.dumps(person_dict, indent=2))
     else:
@@ -320,8 +366,18 @@ def projects() -> None:
 @click.pass_context
 def projects_list(ctx: click.Context) -> None:
     """Print every project in the vault."""
-    index = _build_index()
-    projects_dicts = [_project_to_dict(p) for p in index.all_projects()]
+    kg = _kg_adapter_conn()
+    if kg is not None:
+        conn, _scopes = kg
+        try:
+            from kb.kg import adapters
+
+            projects_dicts = adapters.projects_list(conn, _kg_adapter_scopes())
+        finally:
+            conn.close()
+    else:
+        index = _build_index()
+        projects_dicts = [_project_to_dict(p) for p in index.all_projects()]
     fmt = _get_format(ctx)
     if fmt == "json":
         click.echo(json.dumps(projects_dicts, indent=2))
@@ -334,8 +390,20 @@ def projects_list(ctx: click.Context) -> None:
 @click.pass_context
 def projects_show(ctx: click.Context, name: str) -> None:
     """Print one project's record, looked up by name or alias."""
-    index = _build_index()
-    project = index.project(name)
+    kg = _kg_adapter_conn()
+    if kg is not None:
+        conn, _scopes = kg
+        try:
+            from kb.kg import adapters
+
+            project_dict = adapters.projects_show(conn, name, _kg_adapter_scopes())
+        finally:
+            conn.close()
+        project = project_dict is not None
+    else:
+        index = _build_index()
+        project = index.project(name)
+        project_dict = _project_to_dict(project) if project else None
     fmt = _get_format(ctx)
     if project is None:
         # Keep stdout clean on success; the error goes to stderr and the exit
@@ -345,7 +413,6 @@ def projects_show(ctx: click.Context, name: str) -> None:
         else:
             click.echo(f"Error: project '{name}' not found", err=True)
         ctx.exit(1)
-    project_dict = _project_to_dict(project)
     if fmt == "json":
         click.echo(json.dumps(project_dict, indent=2))
     else:
@@ -361,8 +428,18 @@ def products() -> None:
 @click.pass_context
 def products_list(ctx: click.Context) -> None:
     """Print every product in the vault."""
-    index = _build_index()
-    products_dicts = [_product_to_dict(p) for p in index.all_products()]
+    kg = _kg_adapter_conn()
+    if kg is not None:
+        conn, _scopes = kg
+        try:
+            from kb.kg import adapters
+
+            products_dicts = adapters.products_list(conn, _kg_adapter_scopes())
+        finally:
+            conn.close()
+    else:
+        index = _build_index()
+        products_dicts = [_product_to_dict(p) for p in index.all_products()]
     fmt = _get_format(ctx)
     if fmt == "json":
         click.echo(json.dumps(products_dicts, indent=2))
@@ -375,8 +452,20 @@ def products_list(ctx: click.Context) -> None:
 @click.pass_context
 def products_show(ctx: click.Context, name: str) -> None:
     """Print one product's record, looked up by name or alias."""
-    index = _build_index()
-    product = index.product(name)
+    kg = _kg_adapter_conn()
+    if kg is not None:
+        conn, _scopes = kg
+        try:
+            from kb.kg import adapters
+
+            product_dict = adapters.products_show(conn, name, _kg_adapter_scopes())
+        finally:
+            conn.close()
+        product = product_dict is not None
+    else:
+        index = _build_index()
+        product = index.product(name)
+        product_dict = _product_to_dict(product) if product else None
     fmt = _get_format(ctx)
     if product is None:
         # Keep stdout clean on success; the error goes to stderr and the exit
@@ -386,7 +475,6 @@ def products_show(ctx: click.Context, name: str) -> None:
         else:
             click.echo(f"Error: product '{name}' not found", err=True)
         ctx.exit(1)
-    product_dict = _product_to_dict(product)
     if fmt == "json":
         click.echo(json.dumps(product_dict, indent=2))
     else:
@@ -657,17 +745,32 @@ def _format_journal_entry_text(entry: dict) -> str:
 @click.pass_context
 def journal_list(ctx: click.Context, from_date: str | None, to_date: str | None) -> None:
     """Print every journal entry in the vault, optionally filtered by date."""
-    index = _build_index()
-    from_d = date.fromisoformat(from_date) if from_date else None
-    to_d = date.fromisoformat(to_date) if to_date else None
-    entries = index.journal_entries(start=from_d, end=to_d)
-    results = [
-        {
-            "date": entry.date,
-            "file": entry.file,
-        }
-        for entry in entries
-    ]
+    kg = _kg_adapter_conn()
+    if kg is not None:
+        conn, _scopes = kg
+        try:
+            from kb.kg import adapters
+
+            results = adapters.journal_list(
+                conn,
+                _kg_adapter_scopes(),
+                start=from_date,
+                end=to_date,
+            )
+        finally:
+            conn.close()
+    else:
+        index = _build_index()
+        from_d = date.fromisoformat(from_date) if from_date else None
+        to_d = date.fromisoformat(to_date) if to_date else None
+        entries = index.journal_entries(start=from_d, end=to_d)
+        results = [
+            {
+                "date": entry.date,
+                "file": entry.file,
+            }
+            for entry in entries
+        ]
     fmt = _get_format(ctx)
     if fmt == "json":
         click.echo(json.dumps(results, indent=2))
@@ -692,6 +795,28 @@ def _format_journal_entry_detail_text(entry: dict) -> str:
 @click.pass_context
 def journal_show(ctx: click.Context, date_str: str) -> None:
     """Print one journal entry's sections/content, looked up by date (YYYY-MM-DD)."""
+    kg = _kg_adapter_conn()
+    result = None
+    if kg is not None:
+        conn, _scopes = kg
+        try:
+            from kb.kg import adapters
+
+            result = adapters.journal_show(conn, date_str, _kg_adapter_scopes())
+        finally:
+            conn.close()
+        if result is None:
+            if _get_format(ctx) == "json":
+                click.echo(json.dumps({"error": "not found", "date": date_str}), err=True)
+            else:
+                click.echo(f"Error: journal entry '{date_str}' not found", err=True)
+            ctx.exit(1)
+        fmt = _get_format(ctx)
+        if fmt == "json":
+            click.echo(json.dumps(result, indent=2))
+        else:
+            click.echo(_format_journal_entry_detail_text(result))
+        return
     index = _build_index()
     d = date.fromisoformat(date_str)
     entries = index.journal_entries(start=d, end=d)
