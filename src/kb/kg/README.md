@@ -1,10 +1,11 @@
-# `kb.kg` — Postgres knowledge graph (phase 2: live vault sync, DB-first kb writes)
+# `kb.kg` — Postgres knowledge graph (DB-only store; vault is a frozen snapshot)
 
 Implements the migration plan
 (`~/.local/share/kb/evaluations/kg-migration-3-to-1-2027-01-01.md`, sections 1
-and 4). The local Postgres database `knowledge` is the canonical write core and
-index; the Obsidian vault stays the human editing surface and the `kb` CLI uses
-the kg-backed adapters by default, with `VaultIndex` kept as the soak fallback.
+and 4). The local Postgres database `knowledge` is the only store of record;
+the `kb` CLI reads and writes it directly. The vault Markdown at
+`~/.local/share/kb` is a frozen, read-only import snapshot — there is no
+Markdown projection, two-way sync worker or conflict queue.
 
 ## Vault location (iCloud requirement)
 
@@ -20,9 +21,7 @@ symlink at `~/.local/share/kb`:
 - Machine-local churn is excluded from indexing (`vaultfs.py`, `.obsidian/workspace*`,
   `kb.db`, locks, `.DS_Store`, hidden `.cq-*`/`.kb-*` archives, `conflicts/`).
 - iCloud conflict copies (`file 2.md`, `file (conflicted copy).md`,
-  `file (1).md`) are never imported as new notes; the sync worker records them
-  in the conflict queue (`sync_conflict` + candidate review claim) and leaves
-  them untouched.
+  `file (1).md`) are never imported as new notes and are skipped read-only.
 
 ## Store
 
@@ -31,16 +30,12 @@ symlink at `~/.local/share/kb`:
 - Tables: `source`, `entity`, `alias`, `claim` (bitemporal:
   `valid_from`/`valid_to`, `recorded_at`/`invalidated_at`, `status`,
   `superseded_by`), `document`, `chunk` (tsv + `vector(384)`), `mention`,
-  `episode`, `ingest_file`, `sync_state`, `sync_conflict`,
-  `schema_version`, plus the `current_claim` view.
+  `episode`, `ingest_file`, `schema_version`, plus the `current_claim` view.
 - Every entity, claim, document and episode carries a mandatory `access`
   (`public` | `private` | `restricted`); queries filter on it.
 - Schema migrations are idempotent (`create table if not exists`,
   `alter table ... add column if not exists`, `schema_version`).
 - Phase-1 schema additions:
-  - `sync_state(file_uri pk, path, file_sha, db_sha, db_frontmatter jsonb,
-    db_frontmatter_text, last_synced_at, state)` — per-file hash + DB frontmatter
-    snapshot for 3-way sync.
   - `alias(alias_norm, kind, source, alias, entity_id, ord, status, ...)` —
     person/project/product/repo aliases, resolved before creating entities;
     dangling entries are kept with `status='dangling'` and surface in review.
@@ -157,33 +152,12 @@ Example client config:
 }
 ```
 
-## Two-way sync worker + conflict queue
+## Vault snapshot (no projection)
 
-`kg sync` runs one vault <-> DB pass (`--vault PATH`; use a scratch copy in
-tests) under the Postgres advisory lock `kg_sync`. `--allow-live` is required
-to point it at the live vault; tests never do. On the live vault the worker is
-run as a long-lived polling process (`--watch --allow-live`), persisted by the
-`kg-sync` LaunchAgent in dotfiles (`dot_config/launchd-yaml/agents.yaml.tmpl`).
-
-- File -> DB: hash the file; skip when equal to `sync_state.file_sha`; parse and
-  apply in one transaction; snapshot `db_frontmatter`.
-- DB -> File: render deterministically per note type; write atomically (temp +
-  rename) only when the rendered hash differs from `db_sha`, re-checking the
-  file hash before rename. The renderer preserves key order, unknown/custom
-  keys and the entire body verbatim; it touches only managed keys (`type,
-  aliases, status, email, slack, github, title, team, product, projects,
-  last_updated, access`) and only when the DB value changed.
-- Both changed: body file-wins; structured keys field-wise 3-way merge against
-  `db_frontmatter` (DB wins only for keys DB changed); same key changed on both
-  sides → conflict copy under `<vault>/conflicts/<rel>.<UTC>.md` (outside indexed
-  dirs), `sync_conflict` row and candidate review claim; live file untouched.
-- Deletions: tombstone the document + invalidate file-sourced claims; no hard
-  deletes.
-
-```sh
-# test against a scratch copy only
-uv run python -m kb.kg sync --vault /tmp/kb-copy --once
-```
+The vault files are never modified by `kb.kg`: no Markdown projection, no
+two-way sync worker and no conflict queue. `kg import` only reads Markdown
+into Postgres (hash-keyed, skipping unchanged files). `kb` CLI writes
+(`journal append`, `action-items …`) update only the `knowledge` database.
 
 ## Dual-read diff
 
@@ -217,22 +191,19 @@ provenance links. `context` resolves PR/entity anchors, gathers current facts,
 review history from work items, decisions, hybrid prose chunks and neighbors
 inside a token budget; every line carries access, confidence and source URI.
 
-## kb CLI adapter shims (default ON in phase 2)
+## kb CLI adapters (DB only)
 
-`src/kb/kg/adapters.py` implements kg-backed replacements for the old kb
-queries (`people/projects/products/journal` list/show, action items) with the
-same JSON shapes, plus DB-first write shims (`journal_append_db`,
-`action_item_set_status_db`) wired into `kb journal append` and `kb
-action-items` status updates. `KB_KG_ADAPTER=1` is the default; set
-`KB_KG_ADAPTER=0` or `KB_LEGACY_INDEX=1` to fall back to `VaultIndex` during
-the soak. If the kg database is unreachable the CLI also falls back to
-`VaultIndex` automatically. DB-first journal documents are projected to
-Markdown by the sync worker on its next pass.
+`src/kb/kg/adapters.py` implements the kg-backed queries (`people/projects/
+products/journal` list/show, action items) with the same JSON shapes, plus
+write shims (`journal_append_db`, `action_item_set_status_db`) wired into `kb
+journal append` and `kb action-items` status updates. The CLI always uses the
+`knowledge` database (`KB_DSN` overrides the DSN for tests); there is no
+file-backed fallback and no Markdown projection.
 
 ## Tests
 
 `uv run pytest tests/unit/test_kg.py tests/unit/test_kg_phase1.py -q` runs pure
 tests everywhere and DB-dependent tests only when local Postgres is reachable
-(each creates/drops its own scratch database; sync tests use a scratch vault
-copy). `test_kg.py` acceptance tests check the local `knowledge` database and
-skip when it is not reachable or not imported. Run `import` first.
+(each creates/drops its own scratch database). `test_kg.py` acceptance tests
+check the local `knowledge` database and skip when it is not reachable or not
+imported. Run `import` first.

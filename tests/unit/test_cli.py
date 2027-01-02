@@ -11,7 +11,7 @@ the dashboard actually start.
 from __future__ import annotations
 
 import json
-import shutil
+import uuid
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -20,13 +20,67 @@ from click.testing import CliRunner
 
 from kb.__main__ import cli
 
+psycopg = pytest.importorskip("psycopg")
+from psycopg.rows import dict_row  # noqa: E402
+
+from kb.kg.importer import Importer  # noqa: E402
+from kb.kg.schema import apply_schema  # noqa: E402
+
 VAULT = Path(__file__).resolve().parents[1] / "fixtures" / "vault"
 
 
 @pytest.fixture(autouse=True)
-def _legacy_cli_adapter(monkeypatch):
-    """These tests exercise the VaultIndex fixture; keep the kg adapter off."""
-    monkeypatch.setenv("KB_KG_ADAPTER", "0")
+def cli_db(monkeypatch):
+    """A scratch knowledge DB imported from the fixture vault."""
+    name = f"kb_cli_test_{uuid.uuid4().hex[:10]}"
+    try:
+        with psycopg.connect("dbname=postgres", autocommit=True) as admin:
+            admin.execute(f'create database "{name}"')
+    except Exception as exc:  # pragma: no cover - depends on local Postgres
+        pytest.skip(f"local Postgres not available: {exc}")
+    dsn = f"dbname={name}"
+    conn = psycopg.connect(dsn, row_factory=dict_row, autocommit=False)
+    try:
+        apply_schema(conn)
+        monkeypatch.setenv("KG_EMBED_BACKEND", "hash")
+        monkeypatch.setenv("KB_DSN", dsn)
+        importer = Importer(conn, vault_root=VAULT, desks_root=VAULT.parent / "no-desks")
+        importer.run()
+        conn.commit()
+        yield conn
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        try:
+            with psycopg.connect("dbname=postgres", autocommit=True) as admin:
+                admin.execute(f'drop database if exists "{name}" with (force)')
+        except Exception:
+            pass
+
+
+def _journal_body(conn, date_str: str):
+    row = conn.execute(
+        "select body from document where path = %s",
+        (f"vault://journal/{date_str}.md",),
+    ).fetchone()
+    return row["body"] if row else None
+
+
+def _seed_journal(conn, date_str: str, body: str) -> None:
+    path = f"vault://journal/{date_str}.md"
+    conn.execute("delete from document where path = %s", (path,))
+    importer = Importer(conn, vault_root=VAULT)
+    importer.add_document(
+        path=path,
+        doc_type="journal",
+        title=date_str,
+        body=body,
+        access="private",
+        file_uri=f"file://{VAULT}/journal/{date_str}.md",
+    )
+    conn.commit()
 
 
 class DescribeBareInvocation:
@@ -86,15 +140,13 @@ class DescribePeopleList:
         assert len(people) == 4
         assert {"name", "title", "team", "email"} <= people[0].keys()
 
-    def it_respects_the_kb_root_env_var_override(self, monkeypatch, tmp_path):
-        (tmp_path / "people").mkdir()
-        (tmp_path / "journal").mkdir()
+    def it_reads_from_the_kg_database_not_the_kb_root_vault(self, monkeypatch, tmp_path):
         monkeypatch.setenv("KB_ROOT", str(tmp_path))
 
         result = CliRunner().invoke(cli, ["people", "list"])
 
         assert result.exit_code == 0
-        assert json.loads(result.output) == []
+        assert len(json.loads(result.output)) == 4
 
     def it_prints_a_text_list_when_format_text_is_specified(self, monkeypatch):
         monkeypatch.setenv("KB_ROOT", str(VAULT))
@@ -200,16 +252,13 @@ class DescribeProjectsList:
         expected_keys = {"name", "status", "product", "github", "linear", "aliases", "people"}
         assert expected_keys <= projects[0].keys()
 
-    def it_respects_the_kb_root_env_var_override(self, monkeypatch, tmp_path):
-        (tmp_path / "people").mkdir()
-        (tmp_path / "projects").mkdir()
-        (tmp_path / "journal").mkdir()
+    def it_reads_from_the_kg_database_not_the_kb_root_vault(self, monkeypatch, tmp_path):
         monkeypatch.setenv("KB_ROOT", str(tmp_path))
 
         result = CliRunner().invoke(cli, ["projects", "list"])
 
         assert result.exit_code == 0
-        assert json.loads(result.output) == []
+        assert len(json.loads(result.output)) == 2
 
 
 class DescribeProjectsShow:
@@ -252,16 +301,13 @@ class DescribeProductsList:
         assert len(products) == 1
         assert {"name", "status", "repos", "linear", "aliases"} <= products[0].keys()
 
-    def it_respects_the_kb_root_env_var_override(self, monkeypatch, tmp_path):
-        (tmp_path / "people").mkdir()
-        (tmp_path / "products").mkdir()
-        (tmp_path / "journal").mkdir()
+    def it_reads_from_the_kg_database_not_the_kb_root_vault(self, monkeypatch, tmp_path):
         monkeypatch.setenv("KB_ROOT", str(tmp_path))
 
         result = CliRunner().invoke(cli, ["products", "list"])
 
         assert result.exit_code == 0
-        assert json.loads(result.output) == []
+        assert len(json.loads(result.output)) == 1
 
 
 class DescribeProductsShow:
@@ -293,11 +339,7 @@ class DescribeProductsShow:
 
 
 class DescribeActionItemsCli:
-    def it_lists_action_items(self, monkeypatch, tmp_path):
-        kb_root = tmp_path / "vault"
-        shutil.copytree(VAULT, kb_root)
-        monkeypatch.setenv("KB_ROOT", str(kb_root))
-
+    def it_lists_action_items(self):
         result = CliRunner().invoke(cli, ["action-items", "list"])
         assert result.exit_code == 0
         items = json.loads(result.output)
@@ -305,11 +347,7 @@ class DescribeActionItemsCli:
         assert len(items) == 3
         assert items[0]["status"] == "todo"
 
-    def it_modifies_status(self, monkeypatch, tmp_path):
-        kb_root = tmp_path / "vault"
-        shutil.copytree(VAULT, kb_root)
-        monkeypatch.setenv("KB_ROOT", str(kb_root))
-
+    def it_modifies_status(self):
         # Progress
         result = CliRunner().invoke(cli, ["action-items", "progress", "3"])
         assert result.exit_code == 0
@@ -343,9 +381,7 @@ class DescribeActionItemsCli:
 
 
 class DescribeJournalAppend:
-    def it_creates_new_journal_with_h1_and_content(self, monkeypatch, tmp_path):
-        (tmp_path / "people").mkdir()
-        (tmp_path / "journal").mkdir()
+    def it_creates_new_journal_with_h1_and_content(self, cli_db, monkeypatch, tmp_path):
         monkeypatch.setenv("KB_ROOT", str(tmp_path))
 
         result = CliRunner().invoke(cli, [
@@ -358,15 +394,11 @@ class DescribeJournalAppend:
         res_data = json.loads(result.output)
         assert res_data["ok"] is True
         assert res_data["data"]["date"] == "2026-07-15"
+        assert _journal_body(cli_db, "2026-07-15") == "# 2026-07-15\n\nSome test content\n"
+        # DB-only: no Markdown file is written into the vault root.
+        assert not (tmp_path / "journal" / "2026-07-15.md").exists()
 
-        created_file = tmp_path / "journal" / "2026-07-15.md"
-        assert created_file.is_file()
-        content = created_file.read_text(encoding="utf-8")
-        assert content == "# 2026-07-15\n\nSome test content\n"
-
-    def it_creates_new_journal_under_specific_section(self, monkeypatch, tmp_path):
-        (tmp_path / "people").mkdir()
-        (tmp_path / "journal").mkdir()
+    def it_creates_new_journal_under_specific_section(self, cli_db, monkeypatch, tmp_path):
         monkeypatch.setenv("KB_ROOT", str(tmp_path))
 
         result = CliRunner().invoke(cli, [
@@ -377,17 +409,13 @@ class DescribeJournalAppend:
         ])
 
         assert result.exit_code == 0
-        created_file = tmp_path / "journal" / "2026-07-15.md"
-        content = created_file.read_text(encoding="utf-8")
-        assert content == "# 2026-07-15\n\n## Git Activity\n- commit 1\n"
+        assert _journal_body(cli_db, "2026-07-15") == (
+            "# 2026-07-15\n\n## Git Activity\n- commit 1\n"
+        )
 
-    def it_appends_to_existing_section(self, monkeypatch, tmp_path):
-        (tmp_path / "people").mkdir()
-        (tmp_path / "journal").mkdir()
-        monkeypatch.setenv("KB_ROOT", str(tmp_path))
-
-        journal_file = tmp_path / "journal" / "2026-07-15.md"
-        journal_file.write_text("# 2026-07-15\n\n## Git Activity\n- commit 1\n", encoding="utf-8")
+    def it_appends_to_existing_section(self, cli_db, monkeypatch):
+        monkeypatch.setenv("KB_ROOT", str(VAULT))
+        _seed_journal(cli_db, "2026-07-15", "# 2026-07-15\n\n## Git Activity\n- commit 1\n")
 
         result = CliRunner().invoke(cli, [
             "journal", "append",
@@ -397,18 +425,16 @@ class DescribeJournalAppend:
         ])
 
         assert result.exit_code == 0
-        content = journal_file.read_text(encoding="utf-8")
-        assert content == "# 2026-07-15\n\n## Git Activity\n- commit 1\n\n- commit 2\n"
+        assert _journal_body(cli_db, "2026-07-15") == (
+            "# 2026-07-15\n\n## Git Activity\n- commit 1\n\n- commit 2\n"
+        )
 
-    def it_creates_section_in_existing_journal_if_missing(self, monkeypatch, tmp_path):
-        (tmp_path / "people").mkdir()
-        (tmp_path / "journal").mkdir()
-        monkeypatch.setenv("KB_ROOT", str(tmp_path))
-
-        journal_file = tmp_path / "journal" / "2026-07-15.md"
-        journal_file.write_text(
+    def it_creates_section_in_existing_journal_if_missing(self, cli_db, monkeypatch):
+        monkeypatch.setenv("KB_ROOT", str(VAULT))
+        _seed_journal(
+            cli_db,
+            "2026-07-15",
             "# 2026-07-15\n\n## Slack Context\n- discussion\n",
-            encoding="utf-8"
         )
 
         result = CliRunner().invoke(cli, [
@@ -419,22 +445,20 @@ class DescribeJournalAppend:
         ])
 
         assert result.exit_code == 0
-        content = journal_file.read_text(encoding="utf-8")
         expected_content = (
             "# 2026-07-15\n\n"
             "## Slack Context\n- discussion\n\n"
             "## Git Activity\n- commit 1\n"
         )
-        assert content == expected_content
+        assert _journal_body(cli_db, "2026-07-15") == expected_content
 
-    def it_inserts_h1_after_preamble_if_no_h1_exists(self, monkeypatch, tmp_path):
-        (tmp_path / "people").mkdir()
-        (tmp_path / "journal").mkdir()
-        monkeypatch.setenv("KB_ROOT", str(tmp_path))
-
-        journal_file = tmp_path / "journal" / "2026-07-15.md"
-        # Frontmatter / preamble (no H1)
-        journal_file.write_text("---\nkey: value\n---\n\nSome preamble content\n", encoding="utf-8")
+    def it_inserts_h1_after_preamble_if_no_h1_exists(self, cli_db, monkeypatch):
+        monkeypatch.setenv("KB_ROOT", str(VAULT))
+        _seed_journal(
+            cli_db,
+            "2026-07-15",
+            "---\nkey: value\n---\n\nSome preamble content\n",
+        )
 
         result = CliRunner().invoke(cli, [
             "journal", "append",
@@ -443,17 +467,14 @@ class DescribeJournalAppend:
         ])
 
         assert result.exit_code == 0
-        content = journal_file.read_text(encoding="utf-8")
         expected_content = (
             "---\nkey: value\n---\n\nSome preamble content\n\n"
             "# 2026-07-15\n\nSome test content\n"
         )
-        assert content == expected_content
+        assert _journal_body(cli_db, "2026-07-15") == expected_content
 
-    def it_supports_reading_content_from_stdin(self, monkeypatch, tmp_path):
-        (tmp_path / "people").mkdir()
-        (tmp_path / "journal").mkdir()
-        monkeypatch.setenv("KB_ROOT", str(tmp_path))
+    def it_supports_reading_content_from_stdin(self, cli_db, monkeypatch):
+        monkeypatch.setenv("KB_ROOT", str(VAULT))
 
         result = CliRunner().invoke(
             cli,
@@ -462,15 +483,11 @@ class DescribeJournalAppend:
         )
 
         assert result.exit_code == 0
-        created_file = tmp_path / "journal" / "2026-07-15.md"
-        content = created_file.read_text(encoding="utf-8")
-        assert content == "# 2026-07-15\n\n## Git Activity\n- stdin commit\n"
+        assert _journal_body(cli_db, "2026-07-15") == (
+            "# 2026-07-15\n\n## Git Activity\n- stdin commit\n"
+        )
 
-    def it_fails_with_validation_on_invalid_date(self, monkeypatch, tmp_path):
-        (tmp_path / "people").mkdir()
-        (tmp_path / "journal").mkdir()
-        monkeypatch.setenv("KB_ROOT", str(tmp_path))
-
+    def it_fails_with_validation_on_invalid_date(self):
         result = CliRunner().invoke(cli, [
             "journal", "append",
             "--date", "invalid-date",
@@ -649,11 +666,7 @@ class DescribeProductsShowFormat:
 
 
 class DescribeActionItemsListFormat:
-    def it_prints_a_text_list_when_format_text_is_specified(self, monkeypatch, tmp_path):
-        kb_root = tmp_path / "vault"
-        shutil.copytree(VAULT, kb_root)
-        monkeypatch.setenv("KB_ROOT", str(kb_root))
-
+    def it_prints_a_text_list_when_format_text_is_specified(self):
         result = CliRunner().invoke(cli, ["--format", "text", "action-items", "list"])
 
         assert result.exit_code == 0

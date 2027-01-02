@@ -1,7 +1,7 @@
-"""Postgres knowledge graph: phase-1 write core, importers, sync and queries.
+"""Postgres knowledge graph: write core, importers and queries.
 
-See ``kg/README.md`` for usage. The vault is the human editing surface; the
-local ``knowledge`` database is the canonical graph/claim store.
+See ``kg/README.md`` for usage. The local ``knowledge`` database is the only
+store; the vault Markdown is a frozen read-only import snapshot.
 """
 
 from __future__ import annotations

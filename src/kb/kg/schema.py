@@ -180,41 +180,6 @@ create index if not exists episode_file on episode (file_uri);
 create index if not exists episode_at on episode (at desc);
 create index if not exists episode_access on episode (access);
 
-create table if not exists sync_state (
-  file_uri text primary key,
-  path text not null default '',
-  file_sha text,
-  db_sha text,
-  db_frontmatter jsonb not null default '{}',
-  db_frontmatter_text text not null default '',
-  last_synced_at timestamptz not null default now(),
-  state text not null default 'synced'
-    check (state in ('synced','conflict','deleted')),
-  updated_at timestamptz not null default now()
-);
-alter table sync_state add column if not exists db_frontmatter_text text not null default '';
-create index if not exists sync_state_path on sync_state (path);
-
-create table if not exists sync_conflict (
-  id uuid primary key,
-  file_uri text not null,
-  path text not null,
-  detected_at timestamptz not null default now(),
-  file_sha text,
-  db_sha text,
-  base_sha text,
-  file_frontmatter jsonb not null default '{}',
-  db_frontmatter jsonb not null default '{}',
-  base_frontmatter jsonb not null default '{}',
-  conflict_keys text[] not null default '{}',
-  conflict_path text,
-  status text not null default 'open' check (status in ('open','resolved')),
-  claim_id uuid references claim(id),
-  resolved_at timestamptz,
-  resolution text
-);
-create index if not exists sync_conflict_open on sync_conflict (status, path);
-
 create or replace view current_claim as
   select * from claim
   where status = 'active' and valid_to is null and invalidated_at is null;

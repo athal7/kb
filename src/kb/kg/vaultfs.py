@@ -1,11 +1,10 @@
-"""Vault filesystem policy shared by import, sync and dual-read.
+"""Vault filesystem policy shared by the read-only import and dual-read.
 
 - Only Markdown under the managed note directories is indexed.
 - Machine-local churn (``.obsidian/workspace*``, ``kb.db``, locks, ``.DS_Store``,
   archived ``.cq-*`` artifacts, hidden files) is excluded from indexing.
 - iCloud conflict copies (``note 2.md``, ``note (conflicted copy).md``,
-  ``note (1).md``) are not new notes; the sync worker records them in the
-  conflict queue instead of importing them.
+  ``note (1).md``) are not new notes and are skipped by the read-only import.
 
 The live vault is expected to live in iCloud Drive with
 ``~/.local/share/kb`` as a symlink, so nothing here assumes the vault path is a

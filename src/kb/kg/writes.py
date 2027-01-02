@@ -867,7 +867,7 @@ def review(
     confidence_threshold: float = 0.55,
     include_dangling: bool = True,
 ) -> dict[str, Any]:
-    """Review queue: candidate/low-confidence claims, open sync conflicts, dangling aliases."""
+    """Review queue: candidate/low-confidence claims and dangling aliases."""
     from .queries import _claim_dict
 
     rows = conn.execute(
@@ -893,26 +893,7 @@ def review(
         (list(scopes), float(confidence_threshold), limit),
     ).fetchall()
     candidates = [_claim_dict(r) for r in rows]
-    conflicts = conn.execute(
-        """
-        select sc.*, c.access as claim_access
-        from sync_conflict sc
-        left join claim c on c.id = sc.claim_id
-        where sc.status = 'open'
-          and (sc.claim_id is null or c.access = any(%s))
-        order by sc.detected_at desc
-        limit %s
-        """,
-        (list(scopes), limit),
-    ).fetchall()
-    conflict_items = []
-    for row in conflicts:
-        item = dict(row)
-        for key in ("id", "claim_id"):
-            if item.get(key) is not None:
-                item[key] = str(item[key])
-        item.pop("claim_access", None)
-        conflict_items.append(item)
+    conflict_items: list[dict[str, Any]] = []
     dangling: list[dict[str, Any]] = []
     if include_dangling:
         rows = conn.execute(

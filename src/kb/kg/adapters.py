@@ -1,15 +1,12 @@
-"""kg-backed replacement shims for the old vault-reading kb adapters.
+"""kg-backed read/write shims for the `kb` CLI.
 
-Phase 2 makes Postgres kg the default read/write path for the `kb` CLI; the
-legacy `VaultIndex` remains available behind ``KB_KG_ADAPTER=0`` or
-``KB_LEGACY_INDEX=1`` during the soak and as the automatic fallback when the
-kg database is unreachable. These functions expose the same JSON shapes backed
-by the Postgres kg.
+Postgres kg is the only store for the CLI; these functions expose the same JSON
+shapes backed by the `knowledge` database, with no vault file projection or
+fallback.
 """
 
 from __future__ import annotations
 
-import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,69 +19,24 @@ from kb.core.parse import parse_journal
 from . import writes
 from .importer import Importer, file_uri_for
 
-ADAPTER_ENV = "KB_KG_ADAPTER"
 ALL_SCOPES = {"public", "private", "restricted"}
-
-
-def adapter_enabled() -> bool:
-    if os.environ.get("KB_LEGACY_INDEX", "").strip().lower() in ("1", "true", "yes", "on"):
-        return False
-    raw = os.environ.get(ADAPTER_ENV)
-    if raw is None or not raw.strip():
-        return True
-    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _scope_list(scopes: set[str] | None) -> list[str]:
     return sorted(scopes) if scopes else sorted(ALL_SCOPES)
 
 
-def _explicit_aliases(
-    conn: psycopg.Connection, entity_id: str, name: str, kind: str
-) -> list[str]:
-    doc_type = {"Person": "person", "Project": "project", "Product": "product"}.get(kind, "")
-    base: list[str] = []
-    if doc_type:
-        row = conn.execute(
-            """
-            select ss.db_frontmatter
-            from document d join sync_state ss on ss.file_uri = d.file_uri
-            where d.type = %s and d.title = %s and d.invalidated_at is null
-            order by d.updated_at desc limit 1
-            """,
-            (doc_type, name),
-        ).fetchone()
-        if row:
-            fm = row["db_frontmatter"] or {}
-            value = fm.get("aliases") if isinstance(fm, dict) else None
-            if isinstance(value, list):
-                base = [str(v) for v in value]
-            elif isinstance(value, (str, int, float)):
-                base = [str(value)]
-    out = list(base)
-    seen = set(out)
-    if not base:
-        rows = conn.execute(
-            """
-            select alias from alias
-            where entity_id = %s and status = 'resolved' and source = 'vault'
-            order by ord, alias
-            """,
-            (entity_id,),
-        ).fetchall()
-        for row in rows:
-            alias = str(row["alias"])
-            if alias not in seen:
-                seen.add(alias)
-                out.append(alias)
+def _explicit_aliases(conn: psycopg.Connection, entity_id: str) -> list[str]:
     rows = conn.execute(
         """
         select alias from alias
-        where entity_id = %s and status = 'resolved' and source = 'kg'
-        order by ord, alias
+        where entity_id = %s and status = 'resolved' and source in ('vault', 'kg')
+        order by case when source = 'vault' then 0 else 1 end, ord, alias
         """,
         (entity_id,),
     ).fetchall()
+    out: list[str] = []
+    seen: set[str] = set()
     for row in rows:
         alias = str(row["alias"])
         if alias not in seen:
@@ -158,7 +110,7 @@ def _people_entities(
                 "email": email,
                 "slack_id": slack,
                 "github": github,
-                "aliases": _explicit_aliases(conn, eid, row["name"], "Person"),
+                "aliases": _explicit_aliases(conn, eid),
             }
         )
     out.sort(key=lambda item: str(item["name"]).casefold())
@@ -230,7 +182,7 @@ def _project_entities(
                 "product": product,
                 "github": github,
                 "linear": linear,
-                "aliases": _explicit_aliases(conn, eid, row["name"], "Project"),
+                "aliases": _explicit_aliases(conn, eid),
                 "people": people,
             }
         )
@@ -268,7 +220,7 @@ def _product_entities(
                 "status": status,
                 "repos": [str(r) for r in repos],
                 "linear": props.get("linear"),
-                "aliases": _explicit_aliases(conn, eid, row["name"], "Product"),
+                "aliases": _explicit_aliases(conn, eid),
             }
         )
     out.sort(key=lambda item: str(item["name"]).casefold())
@@ -459,7 +411,7 @@ def journal_append_db(
     section: str | None,
     content: str,
 ) -> dict[str, Any]:
-    """DB-first journal append shim (the sync worker projects the file)."""
+    """Append to a journal document in the kg DB (no Markdown projection)."""
     rel = f"journal/{date_str}.md"
     path = f"vault://{rel}"
     row = conn.execute(
@@ -538,7 +490,7 @@ def journal_append_db(
 def action_item_set_status_db(
     conn: psycopg.Connection, line_no: int, status: str
 ) -> dict[str, Any]:
-    """DB-first action item status shim (phase 2 wires projection + CLI)."""
+    """Set an action item's status claim in the kg DB (no Markdown projection)."""
     if status not in ("todo", "in_progress", "completed"):
         raise ValueError(f"unknown status: {status}")
     row = conn.execute(
@@ -576,11 +528,9 @@ def action_item_set_status_db(
 
 
 __all__ = [
-    "ADAPTER_ENV",
     "action_item_set_status_db",
     "action_items",
     "action_items_list",
-    "adapter_enabled",
     "journal_append_db",
     "journal_list",
     "journal_show",

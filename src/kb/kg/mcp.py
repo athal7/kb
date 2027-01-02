@@ -212,7 +212,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "kg_review",
         "description": (
-            "Review queue: candidate/low-confidence claims, open conflicts, dangling aliases."
+            "Review queue: candidate/low-confidence claims and dangling aliases."
         ),
         "inputSchema": {
             "type": "object",

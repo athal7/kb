@@ -31,14 +31,8 @@ from kb.config import (
     resolve_kb_root,
     set_config_value,
 )
-from kb.core.actionitems import (
-    ACTION_ITEMS_FILENAME,
-    ActionItem,
-    ActionItemsFile,
-    load_action_items,
-)
+from kb.core.actionitems import ActionItem, load_action_items
 from kb.core.index import VaultIndex
-from kb.core.models import Person, Product, Project
 from kb.core.openspec import AmbiguousChangeError, OpenSpecImportError, OpenSpecStore
 from kb.platform.eventkit_services import EventKitCalendarService, EventKitRemindersService
 from kb.plugin_config import default_config_path, load_config
@@ -88,35 +82,14 @@ def build_app() -> Dashboard:
     )
 
 
-def _build_index() -> VaultIndex:
-    """Resolve KB_ROOT and scan the vault.
+def _kg_conn():
+    """Open the kg DB connection used by CLI reads/writes (the only store)."""
+    from kb.kg.schema import connect
 
-    The shared seam for every non-interactive subcommand — `people list`,
-    `people show`, and any future read-only command group — so each one
-    doesn't re-derive KB_ROOT resolution on its own.
-    """
-    kb_root = resolve_kb_root(None, validate=True)
-    return VaultIndex.build(kb_root)
-
-
-def _kg_adapter_conn():
-    """Return a kg connection when the kg adapter is enabled and reachable.
-
-    Phase 2 defaults ON; ``KB_KG_ADAPTER=0`` or ``KB_LEGACY_INDEX=1`` keeps
-    the VaultIndex fallback during soak, and any connection failure falls back
-    to VaultIndex automatically. The adapter shims live in kb.kg.adapters.
-    """
-    from kb.kg.adapters import adapter_enabled
-
-    if not adapter_enabled():
-        return None
     try:
-        from kb.kg.queries import parse_scopes
-        from kb.kg.schema import connect
-
-        return connect(), parse_scopes(os.environ.get("KG_SCOPES"))
-    except Exception:
-        return None
+        return connect(os.environ.get("KB_DSN"))
+    except Exception as exc:
+        raise click.ClickException(f"knowledge database unreachable: {exc}") from exc
 
 
 def _kg_adapter_scopes() -> set[str]:
@@ -127,31 +100,6 @@ def _kg_adapter_scopes() -> set[str]:
         # Local human kb CLI: expose every access label unless KG_SCOPES narrows.
         return {"public", "private", "restricted"}
     return parse_scopes(raw)
-
-
-def _entity_display_name(entity: Person | Project | Product) -> str:
-    """The vault's H1-heading-is-the-display-name convention (see index.py's
-    _title_of) isn't exposed on the entity itself, since VaultIndex only tracks
-    it internally keyed by canonical name. Recompute it here from the
-    entity's own sections, falling back to the file's canonical stem for an
-    entity file with no H1 heading.
-    """
-    for section in entity.sections:
-        if section.level == 1 and section.heading:
-            return section.heading
-    return Path(entity.file).stem
-
-
-def _person_to_dict(person: Person) -> dict:
-    return {
-        "name": _entity_display_name(person),
-        "title": person.title,
-        "team": person.team,
-        "email": person.email,
-        "slack_id": person.slack_id,
-        "github": person.github,
-        "aliases": person.aliases,
-    }
 
 
 def _get_format(ctx: click.Context) -> str:
@@ -185,18 +133,6 @@ def _format_person_text(person_dict: dict) -> str:
     return "\n".join(lines)
 
 
-def _project_to_dict(project: Project) -> dict:
-    return {
-        "name": _entity_display_name(project),
-        "status": project.status,
-        "product": project.product_link.raw_text if project.product_link else None,
-        "github": project.github,
-        "linear": project.linear,
-        "aliases": project.aliases,
-        "people": [link.raw_text for link in project.people_links],
-    }
-
-
 def _format_project_text(project_dict: dict) -> str:
     """Format a project's details in a human-readable text block."""
     lines = [f"Name: {project_dict['name']}"]
@@ -213,16 +149,6 @@ def _format_project_text(project_dict: dict) -> str:
     if project_dict.get("aliases"):
         lines.append(f"Aliases: {', '.join(project_dict['aliases'])}")
     return "\n".join(lines)
-
-
-def _product_to_dict(product: Product) -> dict:
-    return {
-        "name": _entity_display_name(product),
-        "status": product.status,
-        "repos": product.repos,
-        "linear": product.linear_label,
-        "aliases": product.aliases,
-    }
 
 
 def _format_product_text(product_dict: dict) -> str:
@@ -307,18 +233,13 @@ def people() -> None:
 @click.pass_context
 def people_list(ctx: click.Context) -> None:
     """Print every person in the vault."""
-    kg = _kg_adapter_conn()
-    if kg is not None:
-        conn, _scopes = kg
-        try:
-            from kb.kg import adapters
+    conn = _kg_conn()
+    try:
+        from kb.kg import adapters
 
-            people_dicts = adapters.people_list(conn, _kg_adapter_scopes())
-        finally:
-            conn.close()
-    else:
-        index = _build_index()
-        people_dicts = [_person_to_dict(p) for p in index.all_people()]
+        people_dicts = adapters.people_list(conn, _kg_adapter_scopes())
+    finally:
+        conn.close()
     fmt = _get_format(ctx)
     if fmt == "json":
         click.echo(json.dumps(people_dicts, indent=2))
@@ -332,22 +253,15 @@ def people_list(ctx: click.Context) -> None:
 @click.pass_context
 def people_show(ctx: click.Context, name: str) -> None:
     """Print one person's record, looked up by name or alias."""
-    kg = _kg_adapter_conn()
-    if kg is not None:
-        conn, _scopes = kg
-        try:
-            from kb.kg import adapters
+    conn = _kg_conn()
+    try:
+        from kb.kg import adapters
 
-            person_dict = adapters.people_show(conn, name, _kg_adapter_scopes())
-        finally:
-            conn.close()
-        person = person_dict is not None
-    else:
-        index = _build_index()
-        person = index.person(name)
-        person_dict = _person_to_dict(person) if person else None
+        person_dict = adapters.people_show(conn, name, _kg_adapter_scopes())
+    finally:
+        conn.close()
     fmt = _get_format(ctx)
-    if person is None:
+    if person_dict is None:
         # Keep stdout clean JSON-on-success; the error goes to stderr and the
         # exit code is the actual success/failure signal for scripts.
         if fmt == "json":
@@ -371,18 +285,13 @@ def projects() -> None:
 @click.pass_context
 def projects_list(ctx: click.Context) -> None:
     """Print every project in the vault."""
-    kg = _kg_adapter_conn()
-    if kg is not None:
-        conn, _scopes = kg
-        try:
-            from kb.kg import adapters
+    conn = _kg_conn()
+    try:
+        from kb.kg import adapters
 
-            projects_dicts = adapters.projects_list(conn, _kg_adapter_scopes())
-        finally:
-            conn.close()
-    else:
-        index = _build_index()
-        projects_dicts = [_project_to_dict(p) for p in index.all_projects()]
+        projects_dicts = adapters.projects_list(conn, _kg_adapter_scopes())
+    finally:
+        conn.close()
     fmt = _get_format(ctx)
     if fmt == "json":
         click.echo(json.dumps(projects_dicts, indent=2))
@@ -395,22 +304,15 @@ def projects_list(ctx: click.Context) -> None:
 @click.pass_context
 def projects_show(ctx: click.Context, name: str) -> None:
     """Print one project's record, looked up by name or alias."""
-    kg = _kg_adapter_conn()
-    if kg is not None:
-        conn, _scopes = kg
-        try:
-            from kb.kg import adapters
+    conn = _kg_conn()
+    try:
+        from kb.kg import adapters
 
-            project_dict = adapters.projects_show(conn, name, _kg_adapter_scopes())
-        finally:
-            conn.close()
-        project = project_dict is not None
-    else:
-        index = _build_index()
-        project = index.project(name)
-        project_dict = _project_to_dict(project) if project else None
+        project_dict = adapters.projects_show(conn, name, _kg_adapter_scopes())
+    finally:
+        conn.close()
     fmt = _get_format(ctx)
-    if project is None:
+    if project_dict is None:
         # Keep stdout clean on success; the error goes to stderr and the exit
         # code is the actual success/failure signal for scripts.
         if fmt == "json":
@@ -433,18 +335,13 @@ def products() -> None:
 @click.pass_context
 def products_list(ctx: click.Context) -> None:
     """Print every product in the vault."""
-    kg = _kg_adapter_conn()
-    if kg is not None:
-        conn, _scopes = kg
-        try:
-            from kb.kg import adapters
+    conn = _kg_conn()
+    try:
+        from kb.kg import adapters
 
-            products_dicts = adapters.products_list(conn, _kg_adapter_scopes())
-        finally:
-            conn.close()
-    else:
-        index = _build_index()
-        products_dicts = [_product_to_dict(p) for p in index.all_products()]
+        products_dicts = adapters.products_list(conn, _kg_adapter_scopes())
+    finally:
+        conn.close()
     fmt = _get_format(ctx)
     if fmt == "json":
         click.echo(json.dumps(products_dicts, indent=2))
@@ -457,22 +354,15 @@ def products_list(ctx: click.Context) -> None:
 @click.pass_context
 def products_show(ctx: click.Context, name: str) -> None:
     """Print one product's record, looked up by name or alias."""
-    kg = _kg_adapter_conn()
-    if kg is not None:
-        conn, _scopes = kg
-        try:
-            from kb.kg import adapters
+    conn = _kg_conn()
+    try:
+        from kb.kg import adapters
 
-            product_dict = adapters.products_show(conn, name, _kg_adapter_scopes())
-        finally:
-            conn.close()
-        product = product_dict is not None
-    else:
-        index = _build_index()
-        product = index.product(name)
-        product_dict = _product_to_dict(product) if product else None
+        product_dict = adapters.products_show(conn, name, _kg_adapter_scopes())
+    finally:
+        conn.close()
     fmt = _get_format(ctx)
-    if product is None:
+    if product_dict is None:
         # Keep stdout clean on success; the error goes to stderr and the exit
         # code is the actual success/failure signal for scripts.
         if fmt == "json":
@@ -491,31 +381,6 @@ def action_items_group() -> None:
     """Manage action items recorded in the vault."""
 
 
-def _get_action_items_file(kb_root: Path) -> tuple[ActionItemsFile | None, str | None]:
-    path = kb_root / ACTION_ITEMS_FILENAME
-    if not path.is_file():
-        return None, f"Action items file {path} not found"
-    try:
-        return ActionItemsFile.parse(path.read_text(encoding="utf-8")), None
-    except Exception as e:
-        return None, f"Error parsing action items file: {e}"
-
-
-def _action_item_to_dict(item: ActionItem) -> dict:
-    status = "todo"
-    if item.checked:
-        status = "completed"
-    elif item.in_progress:
-        status = "in_progress"
-
-    return {
-        "line_no": item.line_no,
-        "source_group": item.source_group,
-        "status": status,
-        "text": item.text,
-    }
-
-
 def _format_action_item_text(item: dict) -> str:
     """Format an action item's fields as a human-readable text block."""
     lines = [f"Line: {item['line_no']}", f"Status: {item['status']}"]
@@ -530,32 +395,13 @@ def _format_action_item_text(item: dict) -> str:
 def action_items_list(ctx: click.Context) -> None:
     """Print open or in-progress action items."""
     fmt = _get_format(ctx)
-    kg = _kg_adapter_conn()
-    if kg is not None:
-        conn, _scopes = kg
-        try:
-            from kb.kg import adapters
+    conn = _kg_conn()
+    try:
+        from kb.kg import adapters
 
-            items = adapters.action_items_list(conn, _kg_adapter_scopes())
-        finally:
-            conn.close()
-        if fmt == "json":
-            click.echo(json.dumps(items, indent=2))
-        else:
-            click.echo("\n\n".join(_format_action_item_text(i) for i in items))
-        return
-    kb_root = resolve_kb_root(None, validate=True)
-    file_obj, error = _get_action_items_file(kb_root)
-    if file_obj is None:
-        if fmt == "json":
-            click.echo(json.dumps({"error": error or "unknown error"}), err=True)
-        else:
-            click.echo(f"Error: {error or 'unknown error'}", err=True)
-        ctx.exit(1)
-
-    # We only return "open" action items (not completed/checked)
-    open_items = [i for i in file_obj.items if not i.checked]
-    items = [_action_item_to_dict(i) for i in open_items]
+        items = adapters.action_items_list(conn, _kg_adapter_scopes())
+    finally:
+        conn.close()
     if fmt == "json":
         click.echo(json.dumps(items, indent=2))
     else:
@@ -563,36 +409,16 @@ def action_items_list(ctx: click.Context) -> None:
 
 
 def _update_action_item_status(line_no: int, status: str) -> None:
-    kg = _kg_adapter_conn()
-    if kg is not None:
-        conn, _scopes = kg
-        try:
-            from kb.kg import adapters
+    conn = _kg_conn()
+    try:
+        from kb.kg import adapters
 
-            adapters.action_item_set_status_db(conn, line_no, status)
-        except ValueError as exc:
-            click.echo(json.dumps({"error": str(exc)}), err=True)
-            click.get_current_context().exit(1)
-        finally:
-            conn.close()
-        click.echo(json.dumps({"ok": True, "line_no": line_no, "status": status}))
-        return
-    kb_root = resolve_kb_root(None, validate=True)
-    file_obj, error = _get_action_items_file(kb_root)
-    if file_obj is None:
-        click.echo(json.dumps({"error": error or "unknown error"}), err=True)
+        adapters.action_item_set_status_db(conn, line_no, status)
+    except ValueError as exc:
+        click.echo(json.dumps({"error": str(exc)}), err=True)
         click.get_current_context().exit(1)
-
-    matching_items = [i for i in file_obj.items if i.line_no == line_no]
-    if not matching_items:
-        click.echo(json.dumps({"error": f"No action item found at line {line_no}"}), err=True)
-        click.get_current_context().exit(1)
-
-    item = matching_items[0]
-    file_obj.set_status(item, status)
-
-    path = kb_root / ACTION_ITEMS_FILENAME
-    path.write_text(file_obj.serialize(), encoding="utf-8")
+    finally:
+        conn.close()
     click.echo(json.dumps({"ok": True, "line_no": line_no, "status": status}))
 
 
@@ -661,109 +487,18 @@ def journal_append(
 
         content = sys.stdin.read()
 
-    kb_root = resolve_kb_root(None, validate=True)
-    kg = _kg_adapter_conn()
-    if kg is not None:
-        conn, _scopes = kg
-        try:
-            from kb.kg import adapters
+    kb_root = resolve_kb_root(None, validate=False)
+    conn = _kg_conn()
+    try:
+        from kb.kg import adapters
 
-            data = adapters.journal_append_db(conn, kb_root, date_str, section, content)
-        finally:
-            conn.close()
-        success_resp = {
-            "contract_version": CONTRACT_VERSION,
-            "ok": True,
-            "data": data,
-            "warnings": [],
-        }
-        click.echo(json.dumps(success_resp, indent=2))
-        return
-    journal_dir = kb_root / "journal"
-    journal_dir.mkdir(parents=True, exist_ok=True)
-    journal_file = journal_dir / f"{date_str}.md"
-
-    # Read existing content or start fresh
-    if journal_file.is_file():
-        file_text = journal_file.read_text(encoding="utf-8")
-    else:
-        file_text = f"# {date_str}\n"
-
-    from kb.core.markdown import Section, split_sections
-
-    sections = split_sections(file_text)
-
-    # Ensure we have the initial H1 section if it's a new file or doesn't have it
-    has_h1 = any(s.level == 1 for s in sections)
-    if not has_h1:
-        insert_at = 1 if sections and sections[0].heading is None else 0
-        sections.insert(insert_at, Section(heading=date_str, level=1, lines=[]))
-
-    content_lines = [line for line in content.split("\n")]
-    if content_lines and content_lines[-1] == "":
-        content_lines.pop()
-
-    if section:
-        target_section = None
-        for s in sections:
-            if s.level == 2 and s.heading and s.heading.strip().lower() == section.strip().lower():
-                target_section = s
-                break
-
-        if target_section is not None:
-            new_lines = list(target_section.lines)
-            if new_lines and new_lines[-1] != "":
-                new_lines.append("")
-            new_lines.extend(content_lines)
-            idx = sections.index(target_section)
-            sections[idx] = Section(
-                heading=target_section.heading, level=target_section.level, lines=new_lines
-            )
-        else:
-            sections.append(Section(heading=section, level=2, lines=content_lines))
-    else:
-        if sections:
-            last_section = sections[-1]
-            new_lines = list(last_section.lines)
-            if new_lines:
-                if new_lines[-1] != "":
-                    new_lines.append("")
-            else:
-                if last_section.level == 1:
-                    new_lines.append("")
-            new_lines.extend(content_lines)
-            sections[-1] = Section(
-                heading=last_section.heading, level=last_section.level, lines=new_lines
-            )
-        else:
-            sections.append(Section(heading=None, level=0, lines=content_lines))
-
-    # Serialize sections back to markdown
-    parts = []
-    for s in sections:
-        part = []
-        if s.heading is not None:
-            part.append(f"{'#' * s.level} {s.heading}")
-        part.extend(s.lines)
-        parts.append("\n".join(part))
-
-    new_text = "\n\n".join(parts)
-    if not new_text.endswith("\n"):
-        new_text += "\n"
-
-    # Write back to disk
-    journal_file.write_text(new_text, encoding="utf-8")
-
-    # Success Response Envelope
+        data = adapters.journal_append_db(conn, kb_root, date_str, section, content)
+    finally:
+        conn.close()
     success_resp = {
         "contract_version": CONTRACT_VERSION,
         "ok": True,
-        "data": {
-            "file": f"journal/{date_str}.md",
-            "date": date_str,
-            "section": section,
-            "bytes_written": len(new_text.encode("utf-8")),
-        },
+        "data": data,
         "warnings": [],
     }
     click.echo(json.dumps(success_resp, indent=2))
@@ -795,32 +530,18 @@ def _format_journal_entry_text(entry: dict) -> str:
 @click.pass_context
 def journal_list(ctx: click.Context, from_date: str | None, to_date: str | None) -> None:
     """Print every journal entry in the vault, optionally filtered by date."""
-    kg = _kg_adapter_conn()
-    if kg is not None:
-        conn, _scopes = kg
-        try:
-            from kb.kg import adapters
+    conn = _kg_conn()
+    try:
+        from kb.kg import adapters
 
-            results = adapters.journal_list(
-                conn,
-                _kg_adapter_scopes(),
-                start=from_date,
-                end=to_date,
-            )
-        finally:
-            conn.close()
-    else:
-        index = _build_index()
-        from_d = date.fromisoformat(from_date) if from_date else None
-        to_d = date.fromisoformat(to_date) if to_date else None
-        entries = index.journal_entries(start=from_d, end=to_d)
-        results = [
-            {
-                "date": entry.date,
-                "file": entry.file,
-            }
-            for entry in entries
-        ]
+        results = adapters.journal_list(
+            conn,
+            _kg_adapter_scopes(),
+            start=from_date,
+            end=to_date,
+        )
+    finally:
+        conn.close()
     fmt = _get_format(ctx)
     if fmt == "json":
         click.echo(json.dumps(results, indent=2))
@@ -845,52 +566,20 @@ def _format_journal_entry_detail_text(entry: dict) -> str:
 @click.pass_context
 def journal_show(ctx: click.Context, date_str: str) -> None:
     """Print one journal entry's sections/content, looked up by date (YYYY-MM-DD)."""
-    kg = _kg_adapter_conn()
-    result = None
-    if kg is not None:
-        conn, _scopes = kg
-        try:
-            from kb.kg import adapters
+    conn = _kg_conn()
+    try:
+        from kb.kg import adapters
 
-            result = adapters.journal_show(conn, date_str, _kg_adapter_scopes())
-        finally:
-            conn.close()
-        if result is None:
-            if _get_format(ctx) == "json":
-                click.echo(json.dumps({"error": "not found", "date": date_str}), err=True)
-            else:
-                click.echo(f"Error: journal entry '{date_str}' not found", err=True)
-            ctx.exit(1)
-        fmt = _get_format(ctx)
-        if fmt == "json":
-            click.echo(json.dumps(result, indent=2))
-        else:
-            click.echo(_format_journal_entry_detail_text(result))
-        return
-    index = _build_index()
-    d = date.fromisoformat(date_str)
-    entries = index.journal_entries(start=d, end=d)
+        result = adapters.journal_show(conn, date_str, _kg_adapter_scopes())
+    finally:
+        conn.close()
     fmt = _get_format(ctx)
-    if not entries:
+    if result is None:
         if fmt == "json":
             click.echo(json.dumps({"error": "not found", "date": date_str}), err=True)
         else:
             click.echo(f"Error: journal entry '{date_str}' not found", err=True)
         ctx.exit(1)
-
-    entry = entries[0]
-    result = {
-        "date": entry.date,
-        "file": entry.file,
-        "sections": [
-            {
-                "heading": s.heading,
-                "level": s.level,
-                "lines": s.lines,
-            }
-            for s in entry.sections
-        ],
-    }
     if fmt == "json":
         click.echo(json.dumps(result, indent=2))
     else:

@@ -1,8 +1,7 @@
-"""Phase-1 tests: write verbs, importers, sync worker, access and dual-read.
+"""Phase-1 tests: write verbs, importers, access and dual-read.
 
 DB-dependent tests create and drop a scratch Postgres database and skip cleanly
-when local Postgres is unavailable. The sync worker always runs against a
-scratch vault copy, never the live vault.
+when local Postgres is unavailable.
 """
 
 from __future__ import annotations
@@ -16,9 +15,8 @@ import pytest
 psycopg = pytest.importorskip("psycopg")
 from psycopg.rows import dict_row  # noqa: E402
 
-from kb.kg import adapters, dualcheck, queries, sync, writes  # noqa: E402
+from kb.kg import adapters, dualcheck, queries, writes  # noqa: E402
 from kb.kg.importer import Importer  # noqa: E402
-from kb.kg.projection import split_raw_frontmatter  # noqa: E402
 from kb.kg.schema import apply_schema  # noqa: E402
 from kb.kg.vaultfs import (  # noqa: E402
     conflict_copy_base,
@@ -189,6 +187,19 @@ class DescribePhase1Import:
         assert second["files_skipped"] >= 4
         assert snapshot() == before
 
+    def it_leaves_the_vault_files_untouched(self, scratch_db, scratch_vault):
+        conn, _dsn = scratch_db
+        before = {
+            p.relative_to(scratch_vault).as_posix(): p.read_bytes()
+            for p in scratch_vault.rglob("*.md")
+        }
+        _import(conn, scratch_vault)
+        after = {
+            p.relative_to(scratch_vault).as_posix(): p.read_bytes()
+            for p in scratch_vault.rglob("*.md")
+        }
+        assert after == before
+
     def it_skips_icloud_conflict_copies_and_machine_churn(self, scratch_db, scratch_vault):
         root = scratch_vault
         _write(root / "people" / "alice 2.md", ALICE_NOTE.replace("Staff Engineer", "Copy"))
@@ -223,194 +234,6 @@ class DescribePhase1Import:
         names = {r["name"] for r in conn.execute("select name from entity").fetchall()}
         assert "Alice Example" in names
         assert not any("Copy" in n or "Conflicted" in n for n in names)
-
-
-class DescribePhase1RoundTripAndSync:
-    def it_round_trips_file_to_db_to_file_and_projects_db_changes(self, scratch_db, scratch_vault):
-        conn, _dsn = scratch_db
-        root = scratch_vault
-        note = root / "people" / "alice.md"
-        original = note.read_text(encoding="utf-8")
-
-        stats = sync.run_once(conn, root, wait_lock=True)
-        assert stats["file_to_db"] >= 4
-        assert note.read_text(encoding="utf-8") == original
-
-        # DB change projects back to the file, preserving custom keys and body.
-        conn.execute("update claim set status = 'superseded' where predicate = 'has_title'")
-        writes.assert_claim(
-            conn,
-            "Alice Example",
-            "has_title",
-            value={"value": "Principal Engineer"},
-            access="private",
-        )
-        conn.commit()
-        stats = sync.run_once(conn, root, wait_lock=True)
-        assert stats["db_to_file"] >= 1
-        updated = note.read_text(encoding="utf-8")
-        assert "title: Principal Engineer" in updated
-        assert "custom_key: keep-me" in updated
-        assert "# Alice Example\n\n## Notes\nOriginal body paragraph.\n" in updated
-        old_fm, old_body, _ = split_raw_frontmatter(original)
-        new_fm, new_body, _ = split_raw_frontmatter(updated)
-        assert new_body == old_body
-        # aliases order preserved
-        assert "  - Alice\n  - alice-dev\n" in new_fm
-
-        # Second pass is a no-op and byte-stable.
-        again = sync.run_once(conn, root, wait_lock=True)
-        assert again["db_to_file"] == 0
-        assert again["file_to_db"] == 0
-        assert note.read_text(encoding="utf-8") == updated
-
-        # File -> DB manual edit (title + body) applies to the DB without rewriting the file.
-        edited = updated.replace("title: Principal Engineer", "title: Staff Engineer")
-        edited = edited.replace("Original body paragraph.", "Edited body paragraph.")
-        note.write_text(edited, encoding="utf-8")
-        stats = sync.run_once(conn, root, wait_lock=True)
-        assert stats["file_to_db"] >= 1
-        assert note.read_text(encoding="utf-8") == edited
-        row = conn.execute(
-            "select body from document where path = 'vault://people/alice.md'"
-        ).fetchone()
-        assert "Edited body paragraph." in row["body"]
-        title_claim = conn.execute(
-            """
-            select c.value from claim c join entity e on e.id = c.subject_id
-            where e.name = 'Alice Example' and c.predicate = 'has_title'
-              and c.status = 'active' and c.valid_to is null
-            """
-        ).fetchone()
-        assert title_claim["value"]["value"] == "Staff Engineer"
-
-    def it_writes_a_conflict_copy_and_queues_review_when_both_sides_change(
-        self, scratch_db, scratch_vault
-    ):
-        conn, _dsn = scratch_db
-        root = scratch_vault
-        note = root / "people" / "alice.md"
-        sync.run_once(conn, root, wait_lock=True)
-        base_raw = note.read_text(encoding="utf-8")
-
-        # Both sides change the same managed key (title).
-        conn.execute("update claim set status = 'superseded' where predicate = 'has_title'")
-        writes.assert_claim(
-            conn,
-            "Alice Example",
-            "has_title",
-            value={"value": "DB Engineer"},
-            access="private",
-        )
-        conn.commit()
-        file_raw = base_raw.replace("title: Staff Engineer", "title: File Engineer")
-        file_raw = file_raw.replace("Original body paragraph.", "File body change.")
-        note.write_text(file_raw, encoding="utf-8")
-
-        stats = sync.run_once(conn, root, wait_lock=True)
-        assert stats["conflicts"] == 1
-        assert note.read_text(encoding="utf-8") == file_raw  # live file untouched
-        conflict_row = conn.execute(
-            "select * from sync_conflict where status = 'open'"
-        ).fetchone()
-        assert conflict_row is not None
-        assert conflict_row["path"] == "people/alice.md"
-        assert "title" in list(conflict_row["conflict_keys"])
-        conflict_copy = root / conflict_row["conflict_path"]
-        assert conflict_copy.is_file()
-        copy_text = conflict_copy.read_text(encoding="utf-8")
-        assert "DB Engineer" in copy_text and "File Engineer" in copy_text
-        assert conflict_row["claim_id"] is not None
-        claim = conn.execute(
-            "select status, confidence from claim where id = %s",
-            (conflict_row["claim_id"],),
-        ).fetchone()
-        assert claim["status"] == "candidate"
-        review = writes.review(conn, ALL)
-        assert review["counts"]["conflicts"] >= 1
-        assert any(c["id"] == str(conflict_row["id"]) for c in review["conflicts"])
-        # DB keeps its current body; conflict was not silently imported.
-        doc = conn.execute(
-            "select body from document where path = 'vault://people/alice.md'"
-        ).fetchone()
-        assert "File body change." not in doc["body"]
-
-        # A repeat sync pass does not duplicate the open conflict.
-        again = sync.run_once(conn, root, wait_lock=True)
-        count = conn.execute(
-            "select count(*) as n from sync_conflict where status = 'open'"
-        ).fetchone()["n"]
-        assert count == 1
-        assert again["conflicts"] == 0
-
-    def it_merges_non_conflicting_file_and_db_changes(self, scratch_db, scratch_vault):
-        conn, _dsn = scratch_db
-        root = scratch_vault
-        note = root / "people" / "alice.md"
-        sync.run_once(conn, root, wait_lock=True)
-        base_raw = note.read_text(encoding="utf-8")
-
-        # DB changes title; file changes email.
-        conn.execute("update claim set status = 'superseded' where predicate = 'has_title'")
-        writes.assert_claim(
-            conn,
-            "Alice Example",
-            "has_title",
-            value={"value": "DB Engineer"},
-            access="private",
-        )
-        conn.commit()
-        edited = base_raw.replace("email: alice@example.com", "email: alice2@example.com")
-        edited = edited.replace("Original body paragraph.", "Merged body paragraph.")
-        note.write_text(edited, encoding="utf-8")
-        stats = sync.run_once(conn, root, wait_lock=True)
-        assert stats["conflicts"] == 0
-        merged = note.read_text(encoding="utf-8")
-        assert "title: DB Engineer" in merged
-        assert "email: alice2@example.com" in merged
-        doc = conn.execute(
-            "select body from document where path = 'vault://people/alice.md'"
-        ).fetchone()
-        assert "Merged body paragraph." in doc["body"]
-
-    def it_records_icloud_conflict_copies_in_conflict_queue_not_as_notes(
-        self, scratch_db, scratch_vault
-    ):
-        conn, _dsn = scratch_db
-        root = scratch_vault
-        sync.run_once(conn, root, wait_lock=True)
-        copy_path = root / "people" / "alice 2.md"
-        copy_path.write_text(ALICE_NOTE.replace("Staff Engineer", "iCloud copy"), encoding="utf-8")
-        stats = sync.run_once(conn, root, wait_lock=True)
-        assert stats["conflict_copies"] == 1
-        rows = conn.execute(
-            "select * from sync_conflict where resolution = 'icloud-conflict-copy'"
-        ).fetchall()
-        assert len(rows) == 1
-        assert rows[0]["conflict_path"] == "people/alice 2.md"
-        assert rows[0]["path"] == "people/alice.md"
-        # Not imported as a new note/entity.
-        assert (
-            conn.execute(
-                "select count(*) as n from document where path = 'vault://people/alice 2.md'"
-            ).fetchone()["n"]
-            == 0
-        )
-        review = writes.review(conn, ALL)
-        assert any(c["resolution"] == "icloud-conflict-copy" for c in review["conflicts"])
-        # dualcheck ignores the conflict copy and still reports zero diffs.
-        report = dualcheck.dualcheck(conn, root)
-        assert report["diff_count"] == 0, report["diffs"]
-
-    def it_enforces_single_sync_lock(self, scratch_db):
-        conn, dsn = scratch_db
-        assert sync.acquire_lock(conn) is True
-        with psycopg.connect(dsn, row_factory=dict_row) as other:
-            assert sync.acquire_lock(other) is False
-        sync.release_lock(conn)
-        with psycopg.connect(dsn, row_factory=dict_row) as other:
-            assert sync.acquire_lock(other) is True
-            sync.release_lock(other)
 
 
 class DescribePhase1Access:
@@ -634,16 +457,9 @@ class DescribePhase1DualRead:
         assert report["counts"]["journal"] == 1
         assert report["counts"]["vault_files"] == 4
 
-    def it_reads_back_the_same_shapes_through_adapters_and_flag_is_off_by_default(
-        self, scratch_db, scratch_vault, monkeypatch
-    ):
+    def it_reads_back_the_same_shapes_through_adapters(self, scratch_db, scratch_vault):
         conn, _dsn = scratch_db
         _import(conn, scratch_vault)
-        assert adapters.adapter_enabled() is True
-        monkeypatch.setenv("KB_KG_ADAPTER", "0")
-        assert adapters.adapter_enabled() is False
-        monkeypatch.setenv("KB_KG_ADAPTER", "1")
-        assert adapters.adapter_enabled() is True
         people = adapters.people_list(conn, ALL)
         assert people == [
             {

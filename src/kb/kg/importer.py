@@ -1065,55 +1065,7 @@ class Importer:
             self._import_decision_sections(note, doc_id, source_id, last_updated)
         if note_type in ("product", "project", "person"):
             self._import_recorded_decisions_note(note)
-        self._sync_state_for_note(note)
         self._mark_file(file_uri, sha)
-
-    def _sync_state_for_note(self, note: dict[str, Any]) -> None:
-        """Record the per-file hash and DB frontmatter snapshot for 3-way sync."""
-        from .projection import normalize_fm, render_note, split_raw_frontmatter
-
-        rel = note["rel"]
-        file_uri = note.get("file_uri") or file_uri_for(note["path"])
-        sha = note.get("sha") or sha256_text(note["raw"])
-        fm_norm = normalize_fm(note["fm"])
-        fm_raw, _body, has_fm = split_raw_frontmatter(note["raw"])
-        fm_text = fm_raw if has_fm and fm_raw is not None else ""
-        self.conn.execute(
-            """
-            insert into sync_state (
-              file_uri, path, file_sha, db_sha, db_frontmatter, db_frontmatter_text,
-              last_synced_at, state, updated_at
-            ) values (%s,%s,%s,null,%s,%s,now(),'synced',now())
-            on conflict (file_uri) do update set
-              path = excluded.path,
-              file_sha = excluded.file_sha,
-              db_frontmatter = excluded.db_frontmatter,
-              db_frontmatter_text = excluded.db_frontmatter_text,
-              state = 'synced',
-              updated_at = now()
-            """,
-            (file_uri, rel, sha, Jsonb(fm_norm), fm_text),
-        )
-        doc_row = self.conn.execute(
-            """
-            select id, path, type, title, body, hash, file_uri, updated_at, access
-            from document where path = %s
-            """,
-            (f"vault://{rel}",),
-        ).fetchone()
-        if doc_row:
-            rendered = render_note(
-                self.conn,
-                rel=rel,
-                doc=dict(doc_row),
-                base_fm=fm_norm,
-                base_fm_text=fm_text or None,
-                note_type=note["type"],
-            )
-            self.conn.execute(
-                "update sync_state set db_sha = %s, last_synced_at = now() where file_uri = %s",
-                (sha256_text(rendered), file_uri),
-            )
 
     def _import_decision_sections(
         self,

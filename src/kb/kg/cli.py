@@ -1,4 +1,4 @@
-"""`kg` CLI: read queries, write verbs, import, sync and dual-read checks."""
+"""`kg` CLI: read queries, write verbs, import and dual-read checks."""
 
 from __future__ import annotations
 
@@ -460,7 +460,7 @@ def explain_cmd(ctx: click.Context, claim: str, predicate: str | None) -> None:
 def review_cmd(
     ctx: click.Context, limit: int, confidence_threshold: float, no_dangling: bool
 ) -> None:
-    """Review queue: candidate/low-confidence claims, open conflicts, dangling aliases."""
+    """Review queue: candidate/low-confidence claims and dangling aliases."""
     with connect(_dsn(ctx)) as conn:
         data = writes.review(
             conn,
@@ -486,37 +486,6 @@ def invalidate_cmd(ctx: click.Context, claim_id: str, reason: str | None) -> Non
         except (PermissionError, ValueError) as exc:
             raise click.ClickException(str(exc)) from exc
         conn.commit()
-    _emit(data)
-
-
-@cli.command("sync")
-@click.option("--vault", default=None, help="Vault root (use a scratch copy in phase 1).")
-@click.option("--watch", is_flag=True, help="Keep polling instead of one pass.")
-@click.option("--interval", default=2.0, type=float, show_default=True)
-@click.option("--allow-live", is_flag=True, help="Explicitly allow syncing the live vault.")
-@click.pass_context
-def sync_cmd(
-    ctx: click.Context, vault: str | None, watch: bool, interval: float, allow_live: bool
-) -> None:
-    """Run one vault <-> DB sync pass (single-writer advisory lock)."""
-    from .schema import apply_schema
-    from .sync import run_worker
-
-    root = vault or os.environ.get(
-        "KB_ROOT", str(Path.home() / ".local/share/kb")
-    )
-    with connect(_dsn(ctx)) as conn:
-        apply_schema(conn)
-    try:
-        data = run_worker(
-            dsn=_dsn(ctx),
-            vault_root=root,
-            once=not watch,
-            interval=interval,
-            allow_live=allow_live,
-        )
-    except RuntimeError as exc:
-        raise click.ClickException(str(exc)) from exc
     _emit(data)
 
 
