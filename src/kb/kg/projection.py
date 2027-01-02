@@ -355,13 +355,10 @@ def _yaml_scalar(value: Any) -> str:
         and not text.startswith(("-", "?", ":", "!", "&", "*", "#", "{", "[", "|", ">", "@", "`"))
     ):
         return text
-    try:
-        import yaml
-
-        dumped = yaml.safe_dump(text, allow_unicode=True, width=1000)
-        return dumped.rstrip("\n")
-    except Exception:
-        return json.dumps(text)
+    # YAML accepts a JSON double-quoted string, and unlike yaml.safe_dump on a
+    # top-level scalar it never appends the "\n...\n" document-end marker that
+    # would corrupt the frontmatter block.
+    return json.dumps(text, ensure_ascii=False)
 
 
 def render_key(key: str, value: Any) -> list[str]:

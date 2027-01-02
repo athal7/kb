@@ -100,10 +100,11 @@ def _build_index() -> VaultIndex:
 
 
 def _kg_adapter_conn():
-    """Return a kg connection only when the phase-2 flag is explicitly enabled.
+    """Return a kg connection when the kg adapter is enabled and reachable.
 
-    Default OFF: the old VaultIndex stays the kb CLI/TUI source of truth in
-    phase 1. The kg-backed adapter shims live in kb.kg.adapters.
+    Phase 2 defaults ON; ``KB_KG_ADAPTER=0`` or ``KB_LEGACY_INDEX=1`` keeps
+    the VaultIndex fallback during soak, and any connection failure falls back
+    to VaultIndex automatically. The adapter shims live in kb.kg.adapters.
     """
     from kb.kg.adapters import adapter_enabled
 
@@ -121,7 +122,11 @@ def _kg_adapter_conn():
 def _kg_adapter_scopes() -> set[str]:
     from kb.kg.queries import parse_scopes
 
-    return parse_scopes(os.environ.get("KG_SCOPES"))
+    raw = os.environ.get("KG_SCOPES")
+    if raw is None or not raw.strip():
+        # Local human kb CLI: expose every access label unless KG_SCOPES narrows.
+        return {"public", "private", "restricted"}
+    return parse_scopes(raw)
 
 
 def _entity_display_name(entity: Person | Project | Product) -> str:
@@ -524,9 +529,23 @@ def _format_action_item_text(item: dict) -> str:
 @click.pass_context
 def action_items_list(ctx: click.Context) -> None:
     """Print open or in-progress action items."""
+    fmt = _get_format(ctx)
+    kg = _kg_adapter_conn()
+    if kg is not None:
+        conn, _scopes = kg
+        try:
+            from kb.kg import adapters
+
+            items = adapters.action_items_list(conn, _kg_adapter_scopes())
+        finally:
+            conn.close()
+        if fmt == "json":
+            click.echo(json.dumps(items, indent=2))
+        else:
+            click.echo("\n\n".join(_format_action_item_text(i) for i in items))
+        return
     kb_root = resolve_kb_root(None, validate=True)
     file_obj, error = _get_action_items_file(kb_root)
-    fmt = _get_format(ctx)
     if file_obj is None:
         if fmt == "json":
             click.echo(json.dumps({"error": error or "unknown error"}), err=True)
@@ -544,6 +563,20 @@ def action_items_list(ctx: click.Context) -> None:
 
 
 def _update_action_item_status(line_no: int, status: str) -> None:
+    kg = _kg_adapter_conn()
+    if kg is not None:
+        conn, _scopes = kg
+        try:
+            from kb.kg import adapters
+
+            adapters.action_item_set_status_db(conn, line_no, status)
+        except ValueError as exc:
+            click.echo(json.dumps({"error": str(exc)}), err=True)
+            click.get_current_context().exit(1)
+        finally:
+            conn.close()
+        click.echo(json.dumps({"ok": True, "line_no": line_no, "status": status}))
+        return
     kb_root = resolve_kb_root(None, validate=True)
     file_obj, error = _get_action_items_file(kb_root)
     if file_obj is None:
@@ -629,6 +662,23 @@ def journal_append(
         content = sys.stdin.read()
 
     kb_root = resolve_kb_root(None, validate=True)
+    kg = _kg_adapter_conn()
+    if kg is not None:
+        conn, _scopes = kg
+        try:
+            from kb.kg import adapters
+
+            data = adapters.journal_append_db(conn, kb_root, date_str, section, content)
+        finally:
+            conn.close()
+        success_resp = {
+            "contract_version": CONTRACT_VERSION,
+            "ok": True,
+            "data": data,
+            "warnings": [],
+        }
+        click.echo(json.dumps(success_resp, indent=2))
+        return
     journal_dir = kb_root / "journal"
     journal_dir.mkdir(parents=True, exist_ok=True)
     journal_file = journal_dir / f"{date_str}.md"

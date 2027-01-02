@@ -639,6 +639,8 @@ class DescribePhase1DualRead:
     ):
         conn, _dsn = scratch_db
         _import(conn, scratch_vault)
+        assert adapters.adapter_enabled() is True
+        monkeypatch.setenv("KB_KG_ADAPTER", "0")
         assert adapters.adapter_enabled() is False
         monkeypatch.setenv("KB_KG_ADAPTER", "1")
         assert adapters.adapter_enabled() is True

@@ -1,8 +1,10 @@
 """kg-backed replacement shims for the old vault-reading kb adapters.
 
-Phase 1 keeps the existing `kb` CLI/TUI on `VaultIndex` by default. These
-functions expose the same JSON shapes backed by the Postgres kg and are gated
-behind ``KB_KG_ADAPTER=1`` (default OFF) until the phase-2 vault cutover.
+Phase 2 makes Postgres kg the default read/write path for the `kb` CLI; the
+legacy `VaultIndex` remains available behind ``KB_KG_ADAPTER=0`` or
+``KB_LEGACY_INDEX=1`` during the soak and as the automatic fallback when the
+kg database is unreachable. These functions expose the same JSON shapes backed
+by the Postgres kg.
 """
 
 from __future__ import annotations
@@ -18,14 +20,19 @@ from kb.core.markdown import Section, split_sections
 from kb.core.parse import parse_journal
 
 from . import writes
-from .importer import Importer
+from .importer import Importer, file_uri_for
 
 ADAPTER_ENV = "KB_KG_ADAPTER"
 ALL_SCOPES = {"public", "private", "restricted"}
 
 
 def adapter_enabled() -> bool:
-    return os.environ.get(ADAPTER_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+    if os.environ.get("KB_LEGACY_INDEX", "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    raw = os.environ.get(ADAPTER_ENV)
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _scope_list(scopes: set[str] | None) -> list[str]:
@@ -461,11 +468,11 @@ def journal_append_db(
     if row:
         file_text = str(row["body"])
         access = row["access"]
-        file_uri = (Path(vault_root) / rel).resolve().as_uri()
+        file_uri = file_uri_for(Path(vault_root) / rel)
     else:
         file_text = f"# {date_str}\n"
         access = "private"
-        file_uri = (Path(vault_root) / rel).resolve().as_uri()
+        file_uri = file_uri_for(Path(vault_root) / rel)
     sections = split_sections(file_text)
     has_h1 = any(s.level == 1 for s in sections)
     if not has_h1:

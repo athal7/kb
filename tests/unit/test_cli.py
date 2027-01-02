@@ -15,11 +15,18 @@ import shutil
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 from click.testing import CliRunner
 
 from kb.__main__ import cli
 
 VAULT = Path(__file__).resolve().parents[1] / "fixtures" / "vault"
+
+
+@pytest.fixture(autouse=True)
+def _legacy_cli_adapter(monkeypatch):
+    """These tests exercise the VaultIndex fixture; keep the kg adapter off."""
+    monkeypatch.setenv("KB_KG_ADAPTER", "0")
 
 
 class DescribeBareInvocation:

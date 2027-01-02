@@ -38,7 +38,7 @@ from psycopg.types.json import Jsonb
 from kb.core.frontmatter import split as split_frontmatter
 
 from . import writes
-from .importer import Importer, sha256_text, stable_id
+from .importer import Importer, file_uri_for, sha256_text, stable_id
 from .projection import (
     KIND_FOR_TYPE,
     MANAGED_KEYS,
@@ -87,7 +87,7 @@ def sync_lock(conn: psycopg.Connection, *, wait: bool = False):
 
 
 def _file_uri(path: Path) -> str:
-    return path.resolve().as_uri()
+    return file_uri_for(path)
 
 
 def _read_fm(raw: str) -> tuple[dict[str, Any], str, bool, str | None]:
@@ -774,6 +774,60 @@ def run_cycle(conn: psycopg.Connection, vault_root: Path) -> dict[str, Any]:
             (row["file_uri"],),
         )
         stats["deleted"] += 1
+
+    # DB -> File for documents created directly in the DB (for example
+    # `kb journal append` under KB_KG_ADAPTER): no file existed when the pass
+    # started, so the file loop above never saw them. Deleted documents were
+    # tombstoned above and are excluded by invalidated_at.
+    doc_rows = conn.execute(
+        """
+        select id, path, type, title, body, hash, file_uri, updated_at, access
+        from document
+        where path like 'vault://%' and invalidated_at is null
+        """
+    ).fetchall()
+    for row in doc_rows:
+        rel = str(row["path"]).removeprefix("vault://")
+        first = rel.split("/", 1)[0]
+        if first not in MANAGED_DIRS:
+            continue
+        if rel in managed:
+            continue
+        path = root / rel
+        if path.exists():
+            continue
+        file_uri = _file_uri(path)
+        state = _get_state(conn, file_uri)
+        if state is not None and state.get("state") == "deleted":
+            state = None
+        base_fm = dict(state.get("db_frontmatter") or {}) if state else None
+        base_fm_text = (
+            str(state.get("db_frontmatter_text") or "") if state else ""
+        )
+        rendered, doc = _render_current(
+            conn,
+            rel,
+            state,
+            base_fm=base_fm,
+            base_fm_text=base_fm_text or None,
+        )
+        if doc is None:
+            stats["errors"].append(f"{rel}: missing document row during projection")
+            continue
+        atomic_write_text(path, rendered)
+        rendered_sha = sha256_text(rendered)
+        new_fm, new_fm_text, _has_fm, _warning = _read_fm(rendered)
+        _set_state(
+            conn,
+            file_uri,
+            rel,
+            file_sha=rendered_sha,
+            db_sha=rendered_sha,
+            fm=new_fm,
+            fm_text=new_fm_text,
+        )
+        managed[rel] = path
+        stats["db_to_file"] += 1
 
     conn.commit()
     return stats

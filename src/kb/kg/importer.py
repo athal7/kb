@@ -79,6 +79,11 @@ def stable_id(*parts: Any) -> str:
     return str(uuid.uuid5(NS, "|".join(str(p) for p in parts)))
 
 
+def file_uri_for(path: Path) -> str:
+    """Logical file URI without resolving symlinks (stable across the iCloud move)."""
+    return Path(os.path.abspath(os.fspath(path))).as_uri()
+
+
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -622,7 +627,7 @@ class Importer:
                 else:
                     note_type = str(fm.get("type") or self._default_type(subdir))
                 title = first_heading(body) or str(fm.get("title") or path.stem)
-                file_uri = path.resolve().as_uri()
+                file_uri = file_uri_for(path)
                 notes.append(
                     {
                         "path": path,
@@ -851,7 +856,7 @@ class Importer:
         return pairs
 
     def _import_vault_note(self, note: dict[str, Any]) -> None:
-        file_uri = note.get("file_uri") or note["path"].resolve().as_uri()
+        file_uri = note.get("file_uri") or file_uri_for(note["path"])
         sha = note.get("sha") or sha256_text(note["raw"])
         self._clear_file(file_uri)
         self.stats["files_imported"] += 1
@@ -1068,7 +1073,7 @@ class Importer:
         from .projection import normalize_fm, render_note, split_raw_frontmatter
 
         rel = note["rel"]
-        file_uri = note.get("file_uri") or note["path"].resolve().as_uri()
+        file_uri = note.get("file_uri") or file_uri_for(note["path"])
         sha = note.get("sha") or sha256_text(note["raw"])
         fm_norm = normalize_fm(note["fm"])
         fm_raw, _body, has_fm = split_raw_frontmatter(note["raw"])
@@ -1118,7 +1123,7 @@ class Importer:
         last_updated: datetime,
     ) -> None:
         body = note["body"]
-        file_uri = note["path"].resolve().as_uri()
+        file_uri = file_uri_for(note["path"])
         access = note["access"]
         seen: dict[str, int] = {}
         for idx, section in enumerate(split_sections(body)):
@@ -1174,7 +1179,7 @@ class Importer:
     def _import_recorded_decisions_note(self, note: dict[str, Any]) -> None:
         if note["type"] not in ("product", "project", "person"):
             return
-        file_uri = note.get("file_uri") or note["path"].resolve().as_uri()
+        file_uri = note.get("file_uri") or file_uri_for(note["path"])
         sha = note.get("sha") or sha256_text(note["raw"])
         access = note["access"]
         last_updated = parse_dt(str(note["fm"].get("last_updated") or "")) or datetime.now(UTC)
@@ -1393,7 +1398,7 @@ class Importer:
             self.stats["files_seen"] += 1
             raw = path.read_text(encoding="utf-8", errors="replace")
             sha = sha256_text(raw)
-            file_uri = path.resolve().as_uri()
+            file_uri = file_uri_for(path)
             if not self._file_changed(file_uri, sha):
                 self.stats["files_skipped"] += 1
                 continue
@@ -1520,7 +1525,7 @@ class Importer:
         self.stats["files_seen"] += 1
         raw = path.read_text(encoding="utf-8", errors="replace")
         sha = sha256_text(raw)
-        file_uri = path.resolve().as_uri()
+        file_uri = file_uri_for(path)
         if not self._file_changed(file_uri, sha):
             self.stats["files_skipped"] += 1
             return
@@ -1921,7 +1926,7 @@ class Importer:
         self.stats["files_seen"] += 1
         raw = path.read_text(encoding="utf-8", errors="replace")
         sha = sha256_text(raw)
-        file_uri = path.resolve().as_uri()
+        file_uri = file_uri_for(path)
         if not self._file_changed(file_uri, sha):
             self.stats["files_skipped"] += 1
             return

@@ -1,10 +1,10 @@
-# `kb.kg` — Postgres knowledge graph (phase 1: write core, full vault import, dual-read)
+# `kb.kg` — Postgres knowledge graph (phase 2: live vault sync, DB-first kb writes)
 
 Implements the migration plan
 (`~/.local/share/kb/evaluations/kg-migration-3-to-1-2027-01-01.md`, sections 1
-and 4). The local Postgres database `knowledge` is the phase-1 write core and
-index; the Obsidian vault stays the human editing surface and the legacy `kb`
-CLI/TUI stays the default reader/writer until phase 2.
+and 4). The local Postgres database `knowledge` is the canonical write core and
+index; the Obsidian vault stays the human editing surface and the `kb` CLI uses
+the kg-backed adapters by default, with `VaultIndex` kept as the soak fallback.
 
 ## Vault location (iCloud requirement)
 
@@ -139,8 +139,10 @@ Example client config:
 ## Two-way sync worker + conflict queue
 
 `kg sync` runs one vault <-> DB pass (`--vault PATH`; use a scratch copy in
-phase 1) under the Postgres advisory lock `kg_sync`. `--allow-live` is required
-to point it at the live vault; tests never do.
+tests) under the Postgres advisory lock `kg_sync`. `--allow-live` is required
+to point it at the live vault; tests never do. On the live vault the worker is
+run as a long-lived polling process (`--watch --allow-live`), persisted by the
+`kg-sync` LaunchAgent in dotfiles (`dot_config/launchd-yaml/agents.yaml.tmpl`).
 
 - File -> DB: hash the file; skip when equal to `sync_state.file_sha`; parse and
   apply in one transaction; snapshot `db_frontmatter`.
@@ -194,14 +196,17 @@ provenance links. `context` resolves PR/entity anchors, gathers current facts,
 review history from work items, decisions, hybrid prose chunks and neighbors
 inside a token budget; every line carries access, confidence and source URI.
 
-## kb CLI adapter shims (flag OFF by default)
+## kb CLI adapter shims (default ON in phase 2)
 
 `src/kb/kg/adapters.py` implements kg-backed replacements for the old kb
 queries (`people/projects/products/journal` list/show, action items) with the
 same JSON shapes, plus DB-first write shims (`journal_append_db`,
-`action_item_set_status_db`). They are gated by `KB_KG_ADAPTER=1` (default
-OFF); the legacy `VaultIndex` stays the default for the `kb` CLI/TUI in phase 1.
-The CLI read paths only branch to the adapters when the flag is explicitly set.
+`action_item_set_status_db`) wired into `kb journal append` and `kb
+action-items` status updates. `KB_KG_ADAPTER=1` is the default; set
+`KB_KG_ADAPTER=0` or `KB_LEGACY_INDEX=1` to fall back to `VaultIndex` during
+the soak. If the kg database is unreachable the CLI also falls back to
+`VaultIndex` automatically. DB-first journal documents are projected to
+Markdown by the sync worker on its next pass.
 
 ## Tests
 
