@@ -96,6 +96,45 @@ def import_cmd(
     _emit({"ok": True, "stats": stats})
 
 
+@cli.command("mnemopi-import")
+@click.option(
+    "--source-root",
+    default=None,
+    help="Mnemopi root dir (default: KG_MNEMOPI_ROOT or ~/.config/omp/agent/memories/mnemopi).",
+)
+@click.option(
+    "--export",
+    "export_path",
+    default=None,
+    help="Write a JSONL export of all source rows to this path before importing.",
+)
+@click.option("--report", "report_path", default=None, help="Write the JSON report to this path.")
+@click.option("--dry-run", is_flag=True, help="Run in a transaction and roll back all DB writes.")
+@click.pass_context
+def mnemopi_import_cmd(
+    ctx: click.Context,
+    source_root: str | None,
+    export_path: str | None,
+    report_path: str | None,
+    dry_run: bool,
+) -> None:
+    """Read-only Mnemopi SQLite -> kg import (private access, dedupe, review queue)."""
+    from .mnemopi_import import run_mnemopi_import
+
+    with connect(_dsn(ctx)) as conn:
+        report = run_mnemopi_import(
+            conn,
+            source_root=source_root,
+            dry_run=dry_run,
+            export_path=export_path,
+        )
+    if report_path:
+        target = Path(report_path).expanduser()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    _emit(report)
+
+
 @cli.command("status")
 @click.pass_context
 def status_cmd(ctx: click.Context) -> None:

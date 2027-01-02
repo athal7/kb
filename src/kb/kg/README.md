@@ -93,6 +93,27 @@ Markdown documents (140 existing + 160 journal + 17 desks + 4 desk-surfaced + 5
 evaluations). Embeddings use a local 384-d `all-MiniLM-L6-v2` when available,
 otherwise a deterministic hashed-embedding fallback (`KG_EMBED_BACKEND=hash`).
 
+## Mnemopi import (phase 3)
+
+```sh
+uv run python -m kb.kg mnemopi-import --dry-run
+uv run python -m kb.kg mnemopi-import \
+  --export ~/Backups/kg-migration/mnemopi-source-rows.jsonl \
+  --report ~/Backups/kg-migration/mnemopi-import-report.json
+```
+
+Reads `~/.config/omp/agent/memories/mnemopi` (root `mnemopi.db` + `banks/*/mnemopi.db`)
+strictly read-only. All source rows are exported to JSONL (with SHA-256 in the
+report) before mapping. Every imported row is `private` (never `public`);
+sensitivity keywords and secret-looking strings are redacted and become
+candidate review claims with `proposed_access='restricted'`. Exact normalized
+text SHA-256 dedupe collapses duplicates while keeping a `source` row per
+original row; pg_trgm near-duplicates (> 0.7) and candidate triples go to
+`kg review`. Unresolvable edges/annotations are listed in the report's
+`quarantined` section. `memory_embeddings` are dropped (the kg backend
+re-embeds chunks/episodes) and operational logs/meta are export-only. Re-runs
+are no-ops keyed by `(source uri, row sha256)`.
+
 ## Write verbs (CLI + MCP)
 
 All writes carry provenance (a `source` row), nullable `valid_from`/`valid_to`,
